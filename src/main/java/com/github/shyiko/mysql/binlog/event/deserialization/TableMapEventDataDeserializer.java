@@ -107,6 +107,7 @@ public class TableMapEventDataDeserializer implements EventDataDeserializer<Tabl
                 case FLOAT:
                 case DOUBLE:
                 case BLOB:
+                case BLOB_COMPRESSED:
                 case JSON:
                 case GEOMETRY:
                 case VECTOR:
@@ -114,6 +115,7 @@ public class TableMapEventDataDeserializer implements EventDataDeserializer<Tabl
                     break;
                 case BIT:
                 case VARCHAR:
+                case VARCHAR_COMPRESSED:
                 case NEWDECIMAL:
                     metadata[i] = inputStream.readInteger(2);
                     break;
