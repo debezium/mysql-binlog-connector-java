@@ -56,9 +56,14 @@ import java.util.TimeZone;
  * {@link ColumnType#VARCHAR}: String
  * {@link ColumnType#VAR_STRING}: String
  * {@link ColumnType#STRING}: String
+ * {@link ColumnType#VARCHAR_COMPRESSED}: String
  * {@link ColumnType#BLOB}: byte[]
+ * {@link ColumnType#BLOB_COMPRESSED}: byte[]
  * {@link ColumnType#GEOMETRY}: byte[]
  * </pre>
+ *
+ * Values of MariaDB columns with the COMPRESSED attribute ({@link ColumnType#VARCHAR_COMPRESSED} and
+ * {@link ColumnType#BLOB_COMPRESSED}) are decompressed and then read like VARCHAR and BLOB values.
  *
  * At the moment {@link ColumnType#GEOMETRY} is unsupported.
  *
@@ -190,6 +195,10 @@ public abstract class AbstractRowsEventDataDeserializer<T extends EventData> imp
                 return deserializeVarString(meta, inputStream);
             case BLOB:
                 return deserializeBlob(meta, inputStream);
+            case VARCHAR_COMPRESSED:
+                return deserializeVarStringCompressed(meta, inputStream);
+            case BLOB_COMPRESSED:
+                return deserializeBlobCompressed(meta, inputStream);
             case ENUM:
                 return deserializeEnum(length, inputStream);
             case SET:
@@ -404,6 +413,40 @@ public abstract class AbstractRowsEventDataDeserializer<T extends EventData> imp
     protected Serializable deserializeBlob(int meta, ByteArrayInputStream inputStream) throws IOException {
         int blobLength = inputStream.readInteger(meta);
         return inputStream.read(blobLength);
+    }
+
+    /**
+     * Reads a MariaDB {@code VARCHAR} or {@code VARBINARY} column with the {@code COMPRESSED} attribute. The value is
+     * decompressed and then read by {@link #deserializeVarString(int, ByteArrayInputStream)}, so that it has the same
+     * representation as the value of a column without the attribute, also when a subclass overrides that method.
+     */
+    protected Serializable deserializeVarStringCompressed(int meta, ByteArrayInputStream inputStream) throws IOException {
+        int lengthBytes = meta < 256 ? 1 : 2;
+        byte[] value = MariadbColumnCompression.decompress(inputStream.read(inputStream.readInteger(lengthBytes)));
+        return deserializeVarString(meta, lengthPrefixed(value, lengthBytes));
+    }
+
+    /**
+     * Reads a MariaDB {@code BLOB} or {@code TEXT} column with the {@code COMPRESSED} attribute. The value is
+     * decompressed and then read by {@link #deserializeBlob(int, ByteArrayInputStream)}, so that it has the same
+     * representation as the value of a column without the attribute, also when a subclass overrides that method.
+     */
+    protected Serializable deserializeBlobCompressed(int meta, ByteArrayInputStream inputStream) throws IOException {
+        byte[] value = MariadbColumnCompression.decompress(inputStream.read(inputStream.readInteger(meta)));
+        return deserializeBlob(meta, lengthPrefixed(value, meta));
+    }
+
+    private static ByteArrayInputStream lengthPrefixed(byte[] value, int lengthBytes) throws IOException {
+        if (lengthBytes < 4 && value.length >= 1 << (8 * lengthBytes)) {
+            throw new IOException("Decompressed value of " + value.length + " bytes does not fit a length of " +
+                lengthBytes + " bytes");
+        }
+        byte[] bytes = new byte[lengthBytes + value.length];
+        for (int i = 0; i < lengthBytes; i++) {
+            bytes[i] = (byte) (value.length >>> (8 * i));
+        }
+        System.arraycopy(value, 0, bytes, lengthBytes, value.length);
+        return new ByteArrayInputStream(bytes);
     }
 
     protected Serializable deserializeVector(int meta, ByteArrayInputStream inputStream) throws IOException {

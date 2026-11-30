@@ -45,6 +45,10 @@ public enum ColumnType {
     TIMESTAMP_V2(17),
     DATETIME_V2(18),
     TIME_V2(19),
+    // columns with the COMPRESSED attribute, available since MariaDB 10.3.2
+    // @see https://mariadb.com/kb/en/storage-engine-independent-column-compression/
+    BLOB_COMPRESSED(140),
+    VARCHAR_COMPRESSED(141),
     VECTOR(242),
     JSON(245),
     NEWDECIMAL(246),
