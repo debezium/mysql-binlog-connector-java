@@ -20,6 +20,7 @@ import com.github.shyiko.mysql.binlog.event.TableMapEventMetadata.DefaultCharset
 import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
@@ -106,10 +107,14 @@ public class TableMapEventMetadataDeserializer {
                     result.setColumnNames(readColumnNames(inputStream));
                     break;
                 case SET_STR_VALUE:
-                    result.setSetStrValues(readTypeValues(inputStream));
+                    List<byte[][]> setValues = readTypeValues(inputStream);
+                    result.setSetStrValueBytes(setValues);
+                    result.setSetStrValues(decodeTypeValues(setValues));
                     break;
                 case ENUM_STR_VALUE:
-                    result.setEnumStrValues(readTypeValues(inputStream));
+                    List<byte[][]> enumValues = readTypeValues(inputStream);
+                    result.setEnumStrValueBytes(enumValues);
+                    result.setEnumStrValues(decodeTypeValues(enumValues));
                     break;
                 case GEOMETRY_TYPE:
                     result.setGeometryTypes(readIntegers(inputStream));
@@ -180,15 +185,31 @@ public class TableMapEventMetadataDeserializer {
         return columnNames;
     }
 
-    private static List<String[]> readTypeValues(ByteArrayInputStream inputStream) throws IOException {
-        List<String[]> result = new ArrayList<String[]>();
+    /**
+     * The server writes ENUM and SET values in the character set of their column, which is given by the
+     * ENUM_AND_SET_DEFAULT_CHARSET and ENUM_AND_SET_COLUMN_CHARSET fields, so keep the bytes as they are.
+     */
+    private static List<byte[][]> readTypeValues(ByteArrayInputStream inputStream) throws IOException {
+        List<byte[][]> result = new ArrayList<byte[][]>();
         while (inputStream.available() > 0) {
-            List<String> typeValues = new ArrayList<String>();
             int valuesCount = inputStream.readPackedInteger();
+            byte[][] typeValues = new byte[valuesCount][];
             for (int i = 0; i < valuesCount; ++i) {
-                typeValues.add(inputStream.readLengthEncodedString());
+                typeValues[i] = inputStream.read(inputStream.readPackedInteger());
             }
-            result.add(typeValues.toArray(new String[typeValues.size()]));
+            result.add(typeValues);
+        }
+        return result;
+    }
+
+    private static List<String[]> decodeTypeValues(List<byte[][]> typeValues) {
+        List<String[]> result = new ArrayList<String[]>(typeValues.size());
+        for (byte[][] values : typeValues) {
+            String[] strings = new String[values.length];
+            for (int i = 0; i < values.length; ++i) {
+                strings[i] = new String(values[i], StandardCharsets.UTF_8);
+            }
+            result.add(strings);
         }
         return result;
     }
