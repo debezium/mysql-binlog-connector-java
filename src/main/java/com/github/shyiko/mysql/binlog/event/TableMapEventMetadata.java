@@ -30,7 +30,9 @@ public class TableMapEventMetadata implements EventData {
     private List<Integer> columnCharsets;
     private List<String> columnNames;
     private List<String[]> setStrValues;
+    private List<byte[][]> setStrValueBytes;
     private List<String[]> enumStrValues;
+    private List<byte[][]> enumStrValueBytes;
     private List<Integer> geometryTypes;
     private List<Integer> simplePrimaryKeys;
     private Map<Integer, Integer> primaryKeysWithPrefix;
@@ -71,6 +73,10 @@ public class TableMapEventMetadata implements EventData {
         this.columnNames = columnNames;
     }
 
+    /**
+     * @return the values of each SET column, decoded as UTF-8 whatever the character set of the column
+     * @see #getSetStrValueBytes()
+     */
     public List<String[]> getSetStrValues() {
         return setStrValues;
     }
@@ -79,12 +85,40 @@ public class TableMapEventMetadata implements EventData {
         this.setStrValues = setStrValues;
     }
 
+    /**
+     * @return the values of each SET column as written by the server, in the character set of the column given by
+     * {@link #getEnumAndSetDefaultCharset()} and {@link #getEnumAndSetColumnCharsets()}
+     */
+    public List<byte[][]> getSetStrValueBytes() {
+        return setStrValueBytes;
+    }
+
+    public void setSetStrValueBytes(List<byte[][]> setStrValueBytes) {
+        this.setStrValueBytes = setStrValueBytes;
+    }
+
+    /**
+     * @return the values of each ENUM column, decoded as UTF-8 whatever the character set of the column
+     * @see #getEnumStrValueBytes()
+     */
     public List<String[]> getEnumStrValues() {
         return enumStrValues;
     }
 
     public void setEnumStrValues(List<String[]> enumStrValues) {
         this.enumStrValues = enumStrValues;
+    }
+
+    /**
+     * @return the values of each ENUM column as written by the server, in the character set of the column given by
+     * {@link #getEnumAndSetDefaultCharset()} and {@link #getEnumAndSetColumnCharsets()}
+     */
+    public List<byte[][]> getEnumStrValueBytes() {
+        return enumStrValueBytes;
+    }
+
+    public void setEnumStrValueBytes(List<byte[][]> enumStrValueBytes) {
+        this.enumStrValueBytes = enumStrValueBytes;
     }
 
     public List<Integer> getGeometryTypes() {
