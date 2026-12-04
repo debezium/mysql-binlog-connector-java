@@ -843,7 +843,7 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
      */
     protected void setupConnection() throws IOException {
         ChecksumType checksumType = fetchBinlogChecksum();
-        if (checksumType != ChecksumType.NONE) {
+        if (checksumType != null) {
             confirmSupportOfChecksum(checksumType);
         }
         setMasterServerId();
@@ -1299,11 +1299,14 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
         binlogPosition = Long.parseLong(getNonNullValue(resultSetRow, 1, "binary log position"));
     }
 
+    /**
+     * @return the server's binlog_checksum, or null when the server does not have the variable
+     */
     private ChecksumType fetchBinlogChecksum() throws IOException {
         channel.write(new QueryCommand("show global variables like 'binlog_checksum'"));
         ResultSetRowPacket[] resultSet = readResultSet();
         if (resultSet.length == 0) {
-            return ChecksumType.NONE;
+            return null;
         }
         return ChecksumType.valueOf(getNonNullValue(resultSet[0], 1, "binlog_checksum").toUpperCase());
     }
@@ -1320,8 +1323,17 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
         return value;
     }
 
+    /**
+     * Tells the server that the client reads events with checksums, also when binlog_checksum is NONE, as a replica
+     * does. The server sends a binary log as it was written, and refuses one written with checksums to a client that
+     * has not told it this, so without it the client could not read the binary logs written before binlog_checksum
+     * was set to NONE, or after it was set back. The checksum of each binary log comes from its FORMAT_DESCRIPTION
+     * event. MySQL 8.0.26 and later read the variable as source_binlog_checksum, earlier versions and MariaDB as
+     * master_binlog_checksum.
+     */
     private void confirmSupportOfChecksum(ChecksumType checksumType) throws IOException {
-        channel.write(new QueryCommand("set @master_binlog_checksum= @@global.binlog_checksum"));
+        channel.write(new QueryCommand("set @master_binlog_checksum = @@global.binlog_checksum, " +
+            "@source_binlog_checksum = @@global.binlog_checksum"));
         byte[] statementResult = channel.read();
         checkError(statementResult);
         eventDeserializer.setChecksumType(checksumType);
