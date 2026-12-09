@@ -1,7 +1,7 @@
 package com.github.shyiko.mysql.binlog;
 
 import com.github.shyiko.mysql.binlog.event.AnnotateRowsEventData;
-import com.github.shyiko.mysql.binlog.event.MariadbGtidEventData;
+import com.github.shyiko.mysql.binlog.event.EventType;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
 import org.testng.SkipException;
 import org.testng.annotations.BeforeMethod;
@@ -95,7 +95,7 @@ public class MariadbBinaryLogClientIntegrationTest extends AbstractIntegrationTe
             eventListener.reset();
             client.connect(5000);
 
-            eventListener.waitFor(MariadbGtidEventData.class, 1, TimeUnit.SECONDS.toMillis(4));
+            eventListener.waitForAtLeast(EventType.MARIADB_GTID, 1, TimeUnit.SECONDS.toMillis(4));
             String gtidSet = client.getGtidSet();
             assertNotNull(gtidSet);
 
