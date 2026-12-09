@@ -193,6 +193,8 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
     private volatile Thread keepAliveThread;
 
     private final ReentrantLock connectLock = new ReentrantLock();
+    // The keepalive executor a reconnect runs for, on the keepalive thread and on the reader it starts.
+    private final ThreadLocal<ExecutorService> keepAliveReconnectOwner = new ThreadLocal<>();
     private final Lock keepAliveThreadExecutorLock = new ReentrantLock();
     private boolean useSendAnnotateRowsEvent;
 
@@ -701,6 +703,12 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
         ThreadPoolExecutor preparedKeepAliveExecutor = null;
         Throwable startupFailure = null;
         try {
+            ExecutorService reconnectOwner = keepAliveReconnectOwner.get();
+            if (reconnectOwner != null && reconnectOwner.isShutdown()) {
+                // A keepalive reconnect canceled by disconnect() must not connect. disconnect() shuts the executor
+                // down before it takes connectLock, so checking with connectLock held leaves no gap.
+                throw new IOException("Keepalive reconnect canceled by disconnect()");
+            }
             Callable<Void> cancelDisconnect = null;
             try {
                 try {
@@ -1160,7 +1168,12 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                         return;
                     }
                     rewindToTransactionStartIfNeeded();
-                    connect(connectTimeout);
+                    keepAliveReconnectOwner.set(threadExecutor);
+                    try {
+                        connect(connectTimeout);
+                    } finally {
+                        keepAliveReconnectOwner.remove();
+                    }
                     failedReconnects = 0;
                 } catch (Exception ce) {
                     if (threadExecutor.isShutdown()) {
@@ -1231,7 +1244,9 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
         };
         registerLifecycleListener(connectListener);
         final AtomicReference<IOException> exceptionReference = new AtomicReference<>();
+        final ExecutorService reconnectOwner = keepAliveReconnectOwner.get();
         Runnable runnable = () -> {
+            keepAliveReconnectOwner.set(reconnectOwner);
             try {
                 setConnectTimeout(timeout);
                 connect();
@@ -1241,6 +1256,8 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
             } catch (Exception e) {
                 exceptionReference.set(new IOException(e)); // method is asynchronous, catch all exceptions so that they are not lost
                 countDownLatch.countDown(); // making sure we don't end up waiting whole "timeout"
+            } finally {
+                keepAliveReconnectOwner.remove();
             }
         };
         newNamedThread(runnable, "blc-" + hostname + ":" + port).start();
@@ -1256,7 +1273,12 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
         }
         if (!started) {
             try {
-                terminateConnect();
+                // A canceled keepalive reconnect leaves its reader to the disconnect() that canceled it: the reader
+                // backs out once it holds connectLock, or that disconnect() closes it. Closing the channel from here
+                // could close a connection that the canceling thread has opened since.
+                if (reconnectOwner == null || !reconnectOwner.isShutdown()) {
+                    terminateConnect();
+                }
             } finally {
                 throw new TimeoutException("BinaryLogClient was unable to connect in " + timeout + "ms");
             }
@@ -1794,6 +1816,8 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
      * As the result following {@link #connect()} resumes client from where it left off.
      */
     public void disconnect() throws IOException {
+        // What this thread connects next is its own request, not the keepalive reconnect it may have been started for.
+        keepAliveReconnectOwner.remove();
         logger.fine(() -> "Disconnecting from " + hostname + ":" + port);
         terminateKeepAliveThread();
         terminateConnect();
