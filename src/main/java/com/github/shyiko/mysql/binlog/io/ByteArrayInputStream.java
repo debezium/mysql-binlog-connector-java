@@ -28,9 +28,18 @@ public class ByteArrayInputStream extends InputStream {
 
     private InputStream inputStream;
     private int peek = -1;
-    private int pos, markPosition;
+    private int pos;
     private int blockLength = -1;
     private int initialBlockLength = -1;
+    // before mark() is called, reset() returns to the state of a new stream, as it returned to position 0 before
+    private Mark mark = new Mark(0, -1, -1, -1);
+
+    /**
+     * The wrapper's own state at {@link #mark(int)}: a cached peek byte has already been read from the underlying
+     * stream, and the block length counts only the bytes that have not, so both have to come back with the position.
+     */
+    private record Mark(int pos, int peek, int blockLength, int initialBlockLength) {
+    }
 
     public ByteArrayInputStream(InputStream inputStream) {
         this.inputStream = inputStream;
@@ -201,10 +210,11 @@ public class ByteArrayInputStream extends InputStream {
 
     @Override
     public int available() throws IOException {
+        int cached = peek != -1 ? 1 : 0;
         if (blockLength != -1) {
-            return blockLength;
+            return cached + blockLength;
         }
-        return inputStream.available();
+        return cached + inputStream.available();
     }
 
     public int peek() throws IOException {
@@ -250,24 +260,25 @@ public class ByteArrayInputStream extends InputStream {
             return 0;
         }
 
+        int count = 0;
         if (peek != -1) {
             b[off] = (byte) peek;
+            peek = -1;
             off += 1;
             len -= 1;
+            count = 1;
+            this.pos += 1;
+        }
+        if (len == 0) {
+            return count;
         }
 
         int read = readWithinBlockBoundaries(b, off, len);
-
         if (read > 0) {
             this.pos += read;
+            return count + read;
         }
-
-        if (peek != -1) {
-            peek = -1;
-            read = read <= 0 ? 1 : read + 1;
-        }
-
-        return read;
+        return count > 0 ? count : read;
     }
 
     private int readWithinBlockBoundaries(byte[] b, int off, int len) throws IOException {
@@ -292,12 +303,24 @@ public class ByteArrayInputStream extends InputStream {
     public void enterBlock(int length) {
         this.blockLength = length < -1 ? -1 : length;
         this.initialBlockLength = length;
+        // a byte cached by peek() has been read from the underlying stream already, and it is the block's first
+        if (peek != -1 && blockLength > 0) {
+            blockLength--;
+        }
     }
 
+    /**
+     * Consumes the rest of the current block, including a byte cached by {@link #peek()}.
+     *
+     * @throws EOFException if the stream ends before the block does
+     */
     public void skipToTheEndOfTheBlock() throws IOException {
         if (blockLength != -1) {
-            skip(blockLength);
-            blockLength = -1;
+            try {
+                skipNBytes(available());
+            } finally {
+                blockLength = -1;
+            }
         }
     }
 
@@ -307,8 +330,8 @@ public class ByteArrayInputStream extends InputStream {
 
     @Override
     public synchronized void mark(int readlimit) {
-        markPosition = pos;
         inputStream.mark(readlimit);
+        mark = new Mark(pos, peek, blockLength, initialBlockLength);
     }
 
     @Override
@@ -318,8 +341,11 @@ public class ByteArrayInputStream extends InputStream {
 
     @Override
     public synchronized void reset() throws IOException {
-        pos = markPosition;
         inputStream.reset();
+        pos = mark.pos();
+        peek = mark.peek();
+        blockLength = mark.blockLength();
+        initialBlockLength = mark.initialBlockLength();
     }
 
     /**

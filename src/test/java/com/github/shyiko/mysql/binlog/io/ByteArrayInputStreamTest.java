@@ -2,7 +2,13 @@ package com.github.shyiko.mysql.binlog.io;
 
 import org.testng.annotations.Test;
 
+import java.io.EOFException;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.expectThrows;
 
 public class ByteArrayInputStreamTest {
     @Test
@@ -113,5 +119,110 @@ public class ByteArrayInputStreamTest {
         assertEquals(read, 3);
         assertEquals(b[0], 5);
         assertEquals(b[2], 7);
+    }
+
+    @Test
+    public void testResetWithoutMarkReturnsToTheStart() throws Exception {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{1, 2, 3});
+        in.read();
+        assertEquals(in.peek(), 2);
+
+        in.reset();
+
+        assertEquals(in.getPosition(), 0);
+        assertEquals(in.read(), 1);
+        assertEquals(in.getPosition(), 1);
+    }
+
+    @Test
+    public void testResetRestoresTheBlockAtMark() throws Exception {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{10, 11, 12});
+        in.enterBlock(2);
+        in.mark(Integer.MAX_VALUE);
+        assertEquals(in.readInteger(2), 11 << 8 | 10);
+
+        in.reset();
+
+        assertEquals(in.readInteger(2), 11 << 8 | 10);
+        assertEquals(in.available(), 0);
+    }
+
+    @Test
+    public void testResetRestoresThePeekedByteAtMark() throws Exception {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{10, 11, 12});
+        assertEquals(in.peek(), 10);
+        in.mark(Integer.MAX_VALUE);
+        assertEquals(in.read(), 10);
+
+        in.reset();
+
+        assertEquals(in.getPosition(), 0);
+        assertEquals(in.read(), 10);
+        assertEquals(in.read(), 11);
+    }
+
+    @Test
+    public void testEnterBlockCountsAPeekedByte() throws Exception {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{10, 11, 12});
+        assertEquals(in.peek(), 10);
+        in.enterBlock(2);
+
+        assertEquals(in.available(), 2);
+        assertEquals(in.readInteger(2), 11 << 8 | 10);
+        assertEquals(in.available(), 0);
+    }
+
+    @Test
+    public void testSkipToTheEndOfTheBlockConsumesAPeekedByte() throws Exception {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{10, 11, 12});
+        in.enterBlock(2);
+        assertEquals(in.peek(), 10);
+        assertEquals(in.available(), 2);
+
+        in.skipToTheEndOfTheBlock();
+
+        assertEquals(in.read(), 12);
+    }
+
+    @Test
+    public void testReadToArrayCountsAPeekedByteInThePosition() throws Exception {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{10, 11, 12});
+        assertEquals(in.peek(), 10);
+        byte[] b = new byte[2];
+
+        assertEquals(in.read(b, 0, 2), 2);
+
+        assertEquals(b, new byte[]{10, 11});
+        assertEquals(in.getPosition(), 2);
+    }
+
+    @Test
+    public void testSkipToTheEndOfTheBlockFailsWhenTheStreamEndsFirst() {
+        ByteArrayInputStream in = new ByteArrayInputStream(new byte[]{10, 11, 12});
+        in.enterBlock(5);
+
+        expectThrows(EOFException.class, in::skipToTheEndOfTheBlock);
+    }
+
+    @Test
+    public void testSkipToTheEndOfTheBlockWhenTheStreamReadsOneByteAtATime() throws Exception {
+        InputStream oneByteAtATime = new FilterInputStream(new java.io.ByteArrayInputStream(new byte[]{1, 2, 3, 4, 5})) {
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                return super.read(b, off, Math.min(len, 1));
+            }
+
+            @Override
+            public long skip(long n) throws IOException {
+                return super.skip(Math.min(n, 1));
+            }
+        };
+        ByteArrayInputStream in = new ByteArrayInputStream(oneByteAtATime);
+        in.enterBlock(4);
+        assertEquals(in.read(), 1);
+
+        in.skipToTheEndOfTheBlock();
+
+        assertEquals(in.read(), 5);
     }
 }
