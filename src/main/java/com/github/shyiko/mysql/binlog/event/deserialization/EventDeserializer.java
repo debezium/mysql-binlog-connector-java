@@ -290,9 +290,11 @@ public class EventDeserializer {
                     formatDescriptionEvent = (FormatDescriptionEventData) eventData;
                 }
                 checksumLength = formatDescriptionEvent.getChecksumType().getLength();
-            } finally {
-                inputStream.skipToTheEndOfTheBlock();
+            } catch (IOException | RuntimeException e) {
+                skipRestOfEventAfterFailure(inputStream, 0, e);
+                throw e;
             }
+            inputStream.skipToTheEndOfTheBlock();
         } catch (IOException e) {
             throw new EventDataDeserializationException(eventHeader, e);
         }
@@ -348,14 +350,31 @@ public class EventDeserializer {
             inputStream.enterBlock(eventBodyLength);
             try {
                 eventData = eventDataDeserializer.deserialize(inputStream);
-            } finally {
-                inputStream.skipToTheEndOfTheBlock();
-                inputStream.skip(checksumLength);
+            } catch (IOException | RuntimeException e) {
+                skipRestOfEventAfterFailure(inputStream, checksumLength, e);
+                throw e;
             }
+            // an event that ends before its header says it does is truncated, not complete
+            inputStream.skipToTheEndOfTheBlock();
+            inputStream.skipNBytes(checksumLength);
         } catch (IOException e) {
             throw new EventDataDeserializationException(eventHeader, e);
         }
         return eventData;
+    }
+
+    /**
+     * Moves to the next event after the data of this one failed to deserialize, so that the caller can go on, and
+     * keeps a failure to do so with the original one.
+     */
+    private static void skipRestOfEventAfterFailure(ByteArrayInputStream inputStream, int checksumLength,
+            Exception failure) {
+        try {
+            inputStream.skipToTheEndOfTheBlock();
+            inputStream.skipNBytes(checksumLength);
+        } catch (IOException e) {
+            failure.addSuppressed(e);
+        }
     }
 
     public EventDataDeserializer getEventDataDeserializer(EventType eventType) {
