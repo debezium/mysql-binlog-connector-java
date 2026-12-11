@@ -544,6 +544,120 @@ public class BinaryLogClientLifecycleTest {
         }
     }
 
+    /**
+     * A keepalive worker that disconnect() stops after it has passed its shutdown check must not open a connection.
+     * The reader it starts finds the worker's executor shut down once it holds connectLock.
+     */
+    @Test(timeOut = 15000)
+    public void disconnectWhileKeepAliveIsAboutToReconnectOpensNoConnection() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            final CountDownLatch aboutToReconnect = new CountDownLatch(1);
+            fixture.beforeReconnect.set(() -> {
+                aboutToReconnect.countDown();
+                try {
+                    Thread.sleep(TimeUnit.SECONDS.toMillis(10));
+                } catch (InterruptedException e) {
+                    // disconnect() interrupts the worker here; it goes on to connect(timeout) as after a real rewind
+                }
+            });
+
+            fixture.client.connect(5000);
+            fixture.allowReconnectAttempts(1);
+            await(aboutToReconnect, "the keepalive worker must pass its shutdown check");
+            fixture.client.disconnect();
+
+            fixture.assertStopped();
+            assertEquals(fixture.timedConnectCalls.get(), 2, "the worker must have gone on to connect(timeout)");
+            assertEquals(fixture.sockets.size(), 1, "the canceled reconnect must not open a connection");
+        }
+    }
+
+    /**
+     * A listener on the reader that a keepalive reconnect started can disconnect and connect again, as Debezium does
+     * when it rewinds the client from an event listener. Its disconnect() cancels the reconnect that started the
+     * reader, not the connection that the listener asks for next.
+     */
+    @Test(timeOut = 15000)
+    public void listenerOnReconnectedReaderCanDisconnectAndConnectAgain() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            final AtomicReference<Throwable> resetFailure = new AtomicReference<>();
+            fixture.client.connect(5000);
+            fixture.afterConnectNotification.set(new BinaryLogClient.AbstractLifecycleListener() {
+                @Override
+                public void onConnect(BinaryLogClient client) {
+                    client.unregisterLifecycleListener(this);
+                    resetFromListener(client, resetFailure);
+                }
+            });
+
+            fixture.allowReconnectAttempts(1);
+            MemorySocket reset = awaitSocket(fixture, 2);
+            await(reset.input.readWaiting, "the connection the listener asked for must enter the receive loop");
+
+            assertNull(resetFailure.get());
+            assertTrue(fixture.client.isConnected());
+            assertFalse(reset.isClosed());
+            fixture.client.disconnect();
+            fixture.assertStopped();
+            assertNull(resetFailure.get());
+        }
+    }
+
+    /**
+     * The same reset from onConnect, while the keepalive worker that started the reader still waits in
+     * connect(timeout). Interrupted there, the canceled worker must leave the connection the listener asks for alone.
+     * It used to close that connection when its two interrupts from disconnect() arrived together, in 5 to 6 of 30 runs.
+     */
+    @Test(timeOut = 15000)
+    public void onConnectOfReconnectedReaderCanDisconnectAndConnectAgain() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            final AtomicInteger connections = new AtomicInteger();
+            final AtomicReference<ThreadPoolExecutor> canceledWorker = new AtomicReference<>();
+            final AtomicReference<Throwable> resetFailure = new AtomicReference<>();
+            fixture.client.registerLifecycleListener(new BinaryLogClient.AbstractLifecycleListener() {
+                @Override
+                public void onConnect(BinaryLogClient client) {
+                    if (connections.incrementAndGet() == 2) {
+                        canceledWorker.set(fixture.keepAliveExecutor());
+                        resetFromListener(client, resetFailure);
+                    }
+                }
+            });
+
+            fixture.client.connect(5000);
+            fixture.allowReconnectAttempts(1);
+            MemorySocket reset = awaitSocket(fixture, 2);
+            await(reset.input.readWaiting, "the connection the listener asked for must enter the receive loop");
+            // Once the canceled worker has terminated, it can no longer close anything.
+            assertTrue(canceledWorker.get().awaitTermination(5, TimeUnit.SECONDS), "the canceled worker must terminate");
+
+            assertNull(resetFailure.get());
+            assertFalse(reset.isClosed(), "the canceled worker must not close the new connection");
+            assertTrue(fixture.client.isConnected());
+            fixture.client.disconnect();
+            fixture.assertStopped();
+        }
+    }
+
+    private static void resetFromListener(BinaryLogClient client, AtomicReference<Throwable> failure) {
+        try {
+            client.disconnect();
+            // blocks in the receive loop of the new connection until it is closed
+            client.connect();
+        } catch (IOException | RuntimeException e) {
+            failure.set(e);
+        }
+    }
+
+    private static MemorySocket awaitSocket(Fixture fixture, int index) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (fixture.sockets.size() <= index) {
+            assertTrue(System.nanoTime() < deadline, "socket " + index + " was not opened");
+            Thread.sleep(10);
+        }
+        return fixture.sockets.get(index);
+    }
+
     private static BinaryLogClient.LifecycleListener failingListener(Throwable failure) {
         return new BinaryLogClient.AbstractLifecycleListener() {
             @Override
@@ -582,6 +696,7 @@ public class BinaryLogClientLifecycleTest {
         private final AtomicReference<Throwable> resetFailure = new AtomicReference<>();
         private final CountDownLatch resetAttemptDone = new CountDownLatch(1);
         private final AtomicReference<BinaryLogClient.LifecycleListener> afterConnectNotification = new AtomicReference<>();
+        private final AtomicReference<Runnable> beforeReconnect = new AtomicReference<>();
         private final AtomicInteger directConnectCalls = new AtomicInteger();
         private final AtomicInteger timedConnectCalls = new AtomicInteger();
         private final BinaryLogClient client;
@@ -612,6 +727,16 @@ public class BinaryLogClientLifecycleTest {
                         return;
                     }
                     super.connect(timeout);
+                }
+
+                @Override
+                void rewindToTransactionStartIfNeeded() {
+                    // runs after the keepalive worker's shutdown check, right before it calls connect(timeout)
+                    Runnable hook = beforeReconnect.get();
+                    if (hook != null) {
+                        hook.run();
+                    }
+                    super.rewindToTransactionStartIfNeeded();
                 }
 
                 @Override
