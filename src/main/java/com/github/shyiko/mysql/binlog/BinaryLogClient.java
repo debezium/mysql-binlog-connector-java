@@ -28,6 +28,7 @@ import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.RotateEventData;
 import com.github.shyiko.mysql.binlog.event.deserialization.AnnotateRowsEventDataDeserializer;
 import com.github.shyiko.mysql.binlog.event.deserialization.ChecksumType;
+import com.github.shyiko.mysql.binlog.event.deserialization.EventChecksumMismatchException;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDataDeserializationException;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDataDeserializer;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
@@ -1369,7 +1370,10 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                     }
                 } catch (Exception e) {
                     Throwable cause = e instanceof EventDataDeserializationException ? e.getCause() : e;
-                    if (cause instanceof EOFException || cause instanceof SocketException) {
+                    // an event that does not match its checksum changed on the way, so it is handled like a lost
+                    // connection instead of being skipped: with keepalive, the client reads it again after reconnecting
+                    if (cause instanceof EOFException || cause instanceof SocketException ||
+                            cause instanceof EventChecksumMismatchException) {
                         throw e;
                     }
                     if (isConnected()) {

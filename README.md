@@ -97,6 +97,14 @@ Two, Maria can send the ANNOTATE_ROWS events which allows you to recover the SQL
 
 See https://mariadb.com/kb/en/annotate_rows_log_event/ and `client.setUseSendAnnotateRowsEvent(true)` 
 
+#### Verifying event checksums
+
+With `binlog_checksum=CRC32`, the server writes a checksum at the end of every event. To compare it with the bytes of
+the event, as a MySQL replica does, call `eventDeserializer.setChecksumVerificationEnabled(true)`. The deserializer
+then throws `EventChecksumMismatchException` instead of returning an event whose bytes changed after the server wrote
+it, and `BinaryLogClient` handles that like a lost connection, so that it does not skip the event. Verification is off
+by default.
+
 #### Controlling event deserialization
 
 > You might need it for several reasons:
