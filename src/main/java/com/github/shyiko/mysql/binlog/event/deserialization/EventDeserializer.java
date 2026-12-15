@@ -26,14 +26,25 @@ import com.github.shyiko.mysql.binlog.event.TransactionPayloadEventData;
 import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.zip.CRC32;
 
 /**
  * @author <a href="mailto:stanley.shyiko@gmail.com">Stanley Shyiko</a>
  */
 public class EventDeserializer {
+
+    // offsets in the event header, which starts the same way in all versions, and the length of a version 4 header
+    private static final int EVENT_TYPE_OFFSET = 4;
+    private static final int EVENT_LENGTH_OFFSET = 9;
+    private static final int FLAGS_OFFSET = 17;
+    private static final int V4_HEADER_LENGTH = 19;
+    // set in the FORMAT_DESCRIPTION event of a binary log while the server writes to it
+    private static final int LOG_EVENT_BINLOG_IN_USE_F = 0x1;
+    private static final int INITIAL_EVENT_BUFFER_LENGTH = 64 * 1024;
 
     private final EventHeaderDeserializer eventHeaderDeserializer;
     private final EventDataDeserializer defaultEventDataDeserializer;
@@ -41,6 +52,10 @@ public class EventDeserializer {
 
     private EnumSet<CompatibilityMode> compatibilitySet = EnumSet.noneOf(CompatibilityMode.class);
     private int checksumLength;
+    private boolean checksumVerificationEnabled;
+    // reused for every event while checksums are verified
+    private final byte[] eventStart = new byte[EVENT_LENGTH_OFFSET + 4];
+    private final CRC32 crc32 = new CRC32();
 
     private final Map<Long, TableMapEventData> tableMapEventByTableId;
 
@@ -173,6 +188,30 @@ public class EventDeserializer {
     }
 
     /**
+     * Makes {@link #nextEvent(ByteArrayInputStream)} verify the CRC32 checksum of each event that has one before it
+     * deserializes the event, as a MySQL replica does with the events that it receives, and throw
+     * {@link EventChecksumMismatchException} instead of returning an event whose bytes do not match its checksum.
+     * {@link com.github.shyiko.mysql.binlog.BinaryLogClient} handles that exception like a lost connection, so that it
+     * does not skip the event. Which events have a checksum is declared by the FORMAT_DESCRIPTION event at the start
+     * of each binary log.
+     * <p>
+     * Off by default. When on, each event is read into memory before it is deserialized.
+     *
+     * @param checksumVerificationEnabled whether to verify the checksums of events
+     */
+    public void setChecksumVerificationEnabled(boolean checksumVerificationEnabled) {
+        this.checksumVerificationEnabled = checksumVerificationEnabled;
+    }
+
+    /**
+     * @return whether the checksums of events are verified
+     * @see #setChecksumVerificationEnabled(boolean)
+     */
+    public boolean isChecksumVerificationEnabled() {
+        return checksumVerificationEnabled;
+    }
+
+    /**
      * @see CompatibilityMode
 	 * @param first at least one CompatabilityMode
 	 * @param rest many modes
@@ -241,6 +280,9 @@ public class EventDeserializer {
     public Event nextEvent(ByteArrayInputStream inputStream) throws IOException {
         if (inputStream.peek() == -1) {
             return null;
+        }
+        if (checksumVerificationEnabled) {
+            inputStream = readVerifiedEvent(inputStream);
         }
         EventHeader eventHeader = eventHeaderDeserializer.deserialize(inputStream);
         EventData eventData;
@@ -375,6 +417,94 @@ public class EventDeserializer {
         } catch (IOException e) {
             failure.addSuppressed(e);
         }
+    }
+
+    /**
+     * Reads the next event into memory and returns its bytes as a stream, after checking that they match the CRC32
+     * checksum of the event, which covers its bytes from the start of the header to the checksum. A FORMAT_DESCRIPTION
+     * event declares whether it and the events after it have a checksum. Before the first one, the checksum type set
+     * through {@link #setChecksumType(ChecksumType)} applies.
+     */
+    private ByteArrayInputStream readVerifiedEvent(ByteArrayInputStream inputStream) throws IOException {
+        byte[] event = readEvent(inputStream);
+        boolean formatDescription =
+            EventType.byEventNumber(event[EVENT_TYPE_OFFSET] & 0xFF) == EventType.FORMAT_DESCRIPTION;
+        boolean hasChecksum = formatDescription ? formatDescriptionHasChecksum(event) :
+            checksumLength == ChecksumType.CRC32.getLength();
+        if (hasChecksum) {
+            verifyCrc32(event, formatDescription);
+        }
+        return new ByteArrayInputStream(event);
+    }
+
+    /**
+     * Reads the bytes of the next event. Its length comes from its header, which is not verified yet, so the buffer
+     * grows as the bytes arrive instead of being allocated for that length at once.
+     */
+    private byte[] readEvent(ByteArrayInputStream inputStream) throws IOException {
+        inputStream.fill(eventStart, 0, eventStart.length);
+        long eventLength = readUnsignedInt(eventStart, EVENT_LENGTH_OFFSET);
+        if (eventLength < eventStart.length || eventLength > Integer.MAX_VALUE) {
+            throw new IOException("Invalid event length " + eventLength);
+        }
+        byte[] event = Arrays.copyOf(eventStart, (int) Math.min(eventLength, INITIAL_EVENT_BUFFER_LENGTH));
+        int length = eventStart.length;
+        while (length < eventLength) {
+            if (length == event.length) {
+                event = Arrays.copyOf(event, (int) Math.min(eventLength, 2L * event.length));
+            }
+            inputStream.fill(event, length, event.length - length);
+            length = event.length;
+        }
+        return event;
+    }
+
+    /**
+     * Tells whether a FORMAT_DESCRIPTION event declares a checksum. As {@link FormatDescriptionEventDataDeserializer}
+     * does, the algorithm is read from the byte after the part of the body whose length the event gives for its own
+     * type, and there is none if the body ends there, as in binary logs written before MySQL 5.6.1. As a MySQL replica
+     * does, any algorithm other than NONE (0) and UNDEF (255) is verified as CRC32, so that a changed algorithm byte
+     * fails the verification instead of disabling it.
+     */
+    private static boolean formatDescriptionHasChecksum(byte[] event) throws IOException {
+        // binlog version (2), server version (50), creation time (4) and header length (1), then a length per type
+        int ownDataLengthOffset = V4_HEADER_LENGTH + 57 + EventType.FORMAT_DESCRIPTION.ordinal() - 1;
+        if (event.length <= ownDataLengthOffset) {
+            throw new IOException("FORMAT_DESCRIPTION event of " + event.length + " bytes is too short");
+        }
+        int algorithmOffset = V4_HEADER_LENGTH + (event[ownDataLengthOffset] & 0xFF);
+        if (algorithmOffset >= event.length) {
+            return false;
+        }
+        int algorithm = event[algorithmOffset] & 0xFF;
+        return algorithm != 0 && algorithm != 255;
+    }
+
+    private void verifyCrc32(byte[] event, boolean formatDescription) throws IOException {
+        int checksumOffset = event.length - ChecksumType.CRC32.getLength();
+        if (checksumOffset < V4_HEADER_LENGTH) {
+            throw new IOException("Event of " + event.length + " bytes is too short for a header and a checksum");
+        }
+        crc32.reset();
+        if (formatDescription && (event[FLAGS_OFFSET] & LOG_EVENT_BINLOG_IN_USE_F) != 0) {
+            // the server clears the flag when it closes the binary log without updating the checksum, which it
+            // computes without the flag
+            crc32.update(event, 0, FLAGS_OFFSET);
+            crc32.update(event[FLAGS_OFFSET] & ~LOG_EVENT_BINLOG_IN_USE_F);
+            crc32.update(event, FLAGS_OFFSET + 1, checksumOffset - FLAGS_OFFSET - 1);
+        } else {
+            crc32.update(event, 0, checksumOffset);
+        }
+        long storedChecksum = readUnsignedInt(event, checksumOffset);
+        if (crc32.getValue() != storedChecksum) {
+            EventHeader eventHeader = eventHeaderDeserializer.deserialize(new ByteArrayInputStream(event));
+            throw new EventChecksumMismatchException(eventHeader, storedChecksum, crc32.getValue());
+        }
+    }
+
+    private static long readUnsignedInt(byte[] bytes, int offset) {
+        return (bytes[offset] & 0xFFL) | (bytes[offset + 1] & 0xFFL) << 8 | (bytes[offset + 2] & 0xFFL) << 16 |
+            (bytes[offset + 3] & 0xFFL) << 24;
     }
 
     public EventDataDeserializer getEventDataDeserializer(EventType eventType) {
