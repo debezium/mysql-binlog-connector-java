@@ -50,6 +50,62 @@ public class QueryEventDataDeserializerTest {
     }
 
     @Test
+    public void testSqlUsesClientCharsetEvenWhenConnectionAndServerUseUtf8() throws IOException {
+        // MySQL latin1 uses Windows-1252. The database name is independent of the SQL bytes.
+        byte[] status = concat(bytes(4, 8, 0, 255, 0, 255, 0), variable(5, "+09:00"));
+        byte[] sql = concat("alter table t comment 'caf".getBytes(StandardCharsets.US_ASCII),
+            bytes(0xe9, ' ', 0x80, 0x27));
+
+        QueryEventData data = deserializer.deserialize(event(status, "주문", sql));
+
+        assertEquals(data.getSql(), "alter table t comment 'café €'");
+        assertEquals(data.getDatabase(), "주문");
+        assertEquals(data.getTimeZone(), "+09:00");
+    }
+
+    @Test
+    public void testEucKrIdentifierAndUnknownVariableAfterCharset() throws IOException {
+        byte[] status = bytes(4, 19, 0, 19, 0, 255, 0, 99, 1);
+        byte[] sql = concat("alter table t add `".getBytes(StandardCharsets.US_ASCII),
+            bytes(0xc7, 0xd1, 0xb1, 0xdb), "` int".getBytes(StandardCharsets.US_ASCII));
+
+        QueryEventData data = deserializer.deserialize(event(status, "test", sql));
+
+        assertEquals(data.getSql(), "alter table t add `한글` int");
+        assertNull(data.getTimeZone());
+    }
+
+    @Test
+    public void testUnsignedLittleEndianCollationIds() throws IOException {
+        // gb18030_chinese_ci (248) and MariaDB euckr_korean_nopad_ci (1043).
+        byte[] gb18030 = bytes(4, 248, 0, 248, 0, 255, 0);
+        byte[] eucKr = bytes(4, 19, 4, 19, 4, 255, 0);
+        assertEquals(deserializer.deserialize(event(gb18030, "", bytes(0xd6, 0xd0))).getSql(), "中");
+        assertEquals(deserializer.deserialize(event(eucKr, "", bytes(0xc7, 0xd1))).getSql(), "한");
+    }
+
+    @Test
+    public void testMissingTruncatedAndUnknownClientCollationKeepUtf8() throws IOException {
+        String sql = "alter table t comment '주문'";
+        for (byte[] status : new byte[][] {
+            bytes(), bytes(4, 8, 0, 8, 0, 8), bytes(99, 4, 8, 0, 8, 0, 8, 0),
+            bytes(4, 8, 1, 8, 0, 8, 0), // 264 is utf8mb4, not latin1 (8)
+            bytes(4, 255, 255, 8, 0, 8, 0)
+        }) {
+            assertEquals(deserializer.deserialize(event(status, "test", sql)).getSql(), sql);
+        }
+    }
+
+    @Test
+    public void testCharsetIsLocalToEachEvent() throws IOException {
+        byte[] latin1 = bytes(4, 8, 0, 8, 0, 8, 0);
+        // The same bytes are valid in both encodings, so guessing from UTF-8 validity is not sufficient.
+        byte[] sql = bytes(0xc3, 0xa9);
+        assertEquals(deserializer.deserialize(event(latin1, "", sql)).getSql(), "Ã©");
+        assertEquals(deserializer.deserialize(event(bytes(), "", sql)).getSql(), "é");
+    }
+
+    @Test
     public void testDeserializeWithTimeZoneAfterCharacterSetCollations() throws IOException {
         // as MariaDB 11.8 writes them for "create table ... default charset = utf8mb4"
         byte[] statusVariables = concat(
@@ -92,30 +148,38 @@ public class QueryEventDataDeserializerTest {
     }
 
     @Test
-    public void testReadTimeZone() {
+    public void testReadTimeZone() throws IOException {
         // the catalog variable of MySQL 5.0.0 to 5.0.3 is followed by a terminating zero
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             variable(2, "std"), bytes(0),
             variable(5, "SYSTEM"))), "SYSTEM");
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             bytes(7, 0, 0),
             variable(5, "Asia/Seoul"))), "Asia/Seoul");
         // MariaDB's collations with one pair and with none
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             bytes(131, 1, 45, 0, 46, 1),
             variable(5, "+01:00"))), "+01:00");
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             bytes(131, 0),
             variable(5, "-03:30"))), "-03:30");
-        assertNull(QueryEventDataDeserializer.readTimeZone(new byte[0]));
+        assertNull(readTimeZone(new byte[0]));
         // truncated
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(5, 6, '+', '0', '9')));
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(5)));
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(131)));
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(131, 9, 8, 0, 8, 0)));
+        assertNull(readTimeZone(bytes(5, 6, '+', '0', '9')));
+        assertNull(readTimeZone(bytes(5)));
+        assertNull(readTimeZone(bytes(131)));
+        assertNull(readTimeZone(bytes(131, 9, 8, 0, 8, 0)));
+    }
+
+    private String readTimeZone(byte[] statusVariables) throws IOException {
+        return deserializer.deserialize(event(statusVariables, "test", "BEGIN")).getTimeZone();
     }
 
     private static ByteArrayInputStream event(byte[] statusVariables, String database, String sql) {
+        return event(statusVariables, database, sql.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static ByteArrayInputStream event(byte[] statusVariables, String database, byte[] sql) {
         byte[] databaseName = database.getBytes(StandardCharsets.UTF_8);
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         write(output, bytes(7, 0, 0, 0)); // thread id
@@ -126,7 +190,7 @@ public class QueryEventDataDeserializerTest {
         write(output, statusVariables);
         write(output, databaseName);
         output.write(0);
-        write(output, sql.getBytes(StandardCharsets.UTF_8));
+        write(output, sql);
         return new ByteArrayInputStream(output.toByteArray());
     }
 
