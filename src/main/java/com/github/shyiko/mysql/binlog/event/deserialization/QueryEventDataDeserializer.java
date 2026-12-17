@@ -19,8 +19,13 @@ import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * @author <a href="mailto:stanley.shyiko@gmail.com">Stanley Shyiko</a>
@@ -42,6 +47,9 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
     // MariaDB 11.2 and later, written before the time zone when the statement resolves the collation of a charset
     private static final int Q_CHARACTER_SET_COLLATIONS = 131;
 
+    private static final Charset LATIN1 = Charset.forName("windows-1252");
+    private static final Map<Integer, Charset> CHARSETS = new ConcurrentHashMap<>();
+
     @Override
     public QueryEventData deserialize(ByteArrayInputStream inputStream) throws IOException {
         QueryEventData eventData = new QueryEventData();
@@ -53,8 +61,56 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
         StatusVariables status = readStatusVariables(inputStream.read(statusLength));
         eventData.setTimeZone(status.timeZone());
         eventData.setDatabase(inputStream.readZeroTerminatedString());
-        eventData.setSql(new String(inputStream.read(inputStream.available()), status.clientCharset()));
+        eventData.setSql(decodeSql(inputStream.read(inputStream.available()), status.clientCharset()));
         return eventData;
+    }
+
+    /**
+     * The server records a statement as the client sent it, in the client charset. Statements that the server
+     * writes itself, such as the CREATE TABLE of a CREATE TABLE ... SELECT, contain identifiers in UTF-8 but
+     * still name the client charset. When the bytes are not valid in the client charset and are valid UTF-8,
+     * read them as UTF-8. A charset that accepts those bytes, such as gbk or any single-byte charset, cannot
+     * reveal such a statement, and the client charset is kept.
+     */
+    private static String decodeSql(byte[] sql, Charset clientCharset) {
+        if (clientCharset.equals(StandardCharsets.UTF_8)) {
+            return new String(sql, StandardCharsets.UTF_8);
+        }
+        if (clientCharset.equals(LATIN1)) {
+            return decodeLatin1(sql);
+        }
+        String decoded = decodeStrictly(sql, clientCharset);
+        if (decoded == null) {
+            decoded = decodeStrictly(sql, StandardCharsets.UTF_8);
+        }
+        return decoded != null ? decoded : new String(sql, clientCharset);
+    }
+
+    private static String decodeStrictly(byte[] bytes, Charset charset) {
+        try {
+            return charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    /**
+     * MySQL latin1 is Windows-1252, except that it maps the five bytes that Windows-1252 leaves undefined
+     * (0x81, 0x8D, 0x8F, 0x90 and 0x9D) to the control characters with the same code.
+     */
+    private static String decodeLatin1(byte[] bytes) {
+        char[] chars = new String(bytes, LATIN1).toCharArray();
+        for (int i = 0; i < bytes.length; i++) {
+            switch (bytes[i] & 0xFF) {
+                case 0x81, 0x8D, 0x8F, 0x90, 0x9D -> chars[i] = (char) (bytes[i] & 0xFF);
+                default -> {
+                }
+            }
+        }
+        return new String(chars);
     }
 
     private record StatusVariables(Charset clientCharset, String timeZone) {
@@ -127,6 +183,10 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
      * Keep UTF-8 for unknown collations and encodings unavailable on this JVM.
      */
     private static Charset charsetForCollation(int id) {
+        return CHARSETS.computeIfAbsent(id, QueryEventDataDeserializer::resolveCharset);
+    }
+
+    private static Charset resolveCharset(int id) {
         String name = switch (id) {
             case 1, 84, 1025, 1108 -> "Big5";
             case 2, 9, 21, 27, 77, 1033, 1101 -> "ISO-8859-2"; // latin2

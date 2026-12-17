@@ -106,6 +106,54 @@ public class QueryEventDataDeserializerTest {
     }
 
     @Test
+    public void testServerWrittenUtf8StatementInMultibyteClientCharset() throws IOException {
+        // CREATE TABLE ... SELECT in an EUC-KR session: the server writes the statement with UTF-8 identifiers.
+        byte[] eucKr = bytes(4, 19, 0, 19, 0, 255, 0);
+        String sql = "CREATE TABLE `복사` (\n  `이름` varchar(10) DEFAULT NULL COMMENT '설명'\n)";
+
+        assertEquals(deserializer.deserialize(event(eucKr, "d", sql)).getSql(), sql);
+        // big5, ujis, sjis, gb2312, cp932 and eucjpms sessions
+        for (int collation : new int[] { 1, 12, 13, 24, 95, 97 }) {
+            assertEquals(deserializer.deserialize(event(bytes(4, collation, 0, 33, 0, 255, 0), "d", sql)).getSql(), sql);
+        }
+    }
+
+    @Test
+    public void testCharsetsThatAcceptUtf8BytesKeepClientCharset() throws IOException {
+        // gbk accepts almost any byte pair, and a single-byte charset accepts every byte
+        String sql = "CREATE TABLE `복사` (id int)";
+        byte[] utf8 = sql.getBytes(StandardCharsets.UTF_8);
+        assertEquals(deserializer.deserialize(event(bytes(4, 28, 0, 33, 0, 255, 0), "d", utf8)).getSql(),
+            new String(utf8, java.nio.charset.Charset.forName("GBK")));
+        assertEquals(deserializer.deserialize(event(bytes(4, 51, 0, 33, 0, 255, 0), "d", utf8)).getSql(),
+            new String(utf8, java.nio.charset.Charset.forName("windows-1251")));
+    }
+
+    @Test
+    public void testStatementThatMixesClientCharsetAndUtf8KeepsClientCharset() throws IOException {
+        // MySQL writes the name of a view in UTF-8 and keeps the SELECT as the client sent it.
+        byte[] eucKr = bytes(4, 19, 0, 19, 0, 255, 0);
+        byte[] sql = concat("CREATE VIEW `".getBytes(StandardCharsets.US_ASCII), "뷰".getBytes(StandardCharsets.UTF_8),
+            "` AS select `".getBytes(StandardCharsets.US_ASCII), bytes(0xc0, 0xcc, 0xb8, 0xa7),
+            "` from t".getBytes(StandardCharsets.US_ASCII));
+
+        String decoded = deserializer.deserialize(event(eucKr, "d", sql)).getSql();
+
+        assertEquals(decoded.substring(decoded.indexOf(" AS ")), " AS select `이름` from t");
+    }
+
+    @Test
+    public void testLatin1MapsBytesUndefinedInWindows1252ToControlCharacters() throws IOException {
+        byte[] latin1 = bytes(4, 8, 0, 8, 0, 8, 0);
+        byte[] sql = bytes('a', 0x81, 0x8d, 0x8f, 0x90, 0x9d, 0x80, 0xe9);
+
+        assertEquals(deserializer.deserialize(event(latin1, "", sql)).getSql(), "a\u0081\u008d\u008f\u0090\u009d€é");
+        // UTF-8 bytes sent by a client that declares latin1 are stored by the server in the same way
+        assertEquals(deserializer.deserialize(event(latin1, "", "이".getBytes(StandardCharsets.UTF_8))).getSql(),
+            "ì\u009d´");
+    }
+
+    @Test
     public void testDeserializeWithTimeZoneAfterCharacterSetCollations() throws IOException {
         // as MariaDB 11.8 writes them for "create table ... default charset = utf8mb4"
         byte[] statusVariables = concat(
