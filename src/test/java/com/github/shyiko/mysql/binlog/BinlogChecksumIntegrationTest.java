@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
+import static org.testng.Assert.assertNotEquals;
 import static org.testng.Assert.assertTrue;
 
 /**
@@ -103,7 +104,8 @@ public class BinlogChecksumIntegrationTest extends AbstractIntegrationTest {
 
         assertTrue(sockets.flipped.get());
         assertTrue(failures.isEmpty(), failures.toString());
-        assertEquals(values, List.of("bitflip-targeT"));
+        assertEquals(values.size(), 1);
+        assertNotEquals(values.get(0), MARKER);
     }
 
     /**

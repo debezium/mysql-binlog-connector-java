@@ -236,6 +236,10 @@ public enum EventType {
         this.eventNumber = eventNumber;
     }
 
+    public int getEventNumber() {
+        return eventNumber;
+    }
+
     private static EventType[] buildEventTypeIndex() {
         EventType[] types = EventType.values();
         int maxEventNumber = Stream.of(types).mapToInt(t -> t.eventNumber).max().orElse(-1);

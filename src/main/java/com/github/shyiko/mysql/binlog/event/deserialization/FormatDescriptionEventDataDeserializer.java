@@ -35,7 +35,7 @@ public class FormatDescriptionEventDataDeserializer implements EventDataDeserial
         eventData.setServerVersion(inputStream.readString(50).trim());
         inputStream.skip(4); // redundant, present in a header
         eventData.setHeaderLength(inputStream.readInteger(1));
-        inputStream.skip(EventType.FORMAT_DESCRIPTION.ordinal() - 1);
+        inputStream.skip(EventType.FORMAT_DESCRIPTION.getEventNumber() - 1);
         eventData.setDataLength(inputStream.readInteger(1));
         int checksumBlockLength = eventBodyLength - eventData.getDataLength();
         ChecksumType checksumType = ChecksumType.NONE;

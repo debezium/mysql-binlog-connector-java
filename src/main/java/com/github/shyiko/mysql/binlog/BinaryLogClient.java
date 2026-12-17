@@ -1371,7 +1371,9 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                 } catch (Exception e) {
                     Throwable cause = e instanceof EventDataDeserializationException ? e.getCause() : e;
                     // an event that does not match its checksum changed on the way, so it is handled like a lost
-                    // connection instead of being skipped: with keepalive, the client reads it again after reconnecting
+                    // connection instead of being skipped: with keepalive, the client reads it again after reconnecting.
+                    // EventChecksumMismatchException is thrown before the event is parsed, so it is never wrapped in
+                    // EventDataDeserializationException; the check on `cause` works because cause == e in that case.
                     if (cause instanceof EOFException || cause instanceof SocketException ||
                             cause instanceof EventChecksumMismatchException) {
                         throw e;

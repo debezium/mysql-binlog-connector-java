@@ -45,6 +45,9 @@ public class EventDeserializer {
     // set in the FORMAT_DESCRIPTION event of a binary log while the server writes to it
     private static final int LOG_EVENT_BINLOG_IN_USE_F = 0x1;
     private static final int INITIAL_EVENT_BUFFER_LENGTH = 64 * 1024;
+    // MySQL caps event size at max_allowed_packet, whose maximum is 1 GB; reject anything larger to avoid OOM on a
+    // corrupted length field before we have verified the event bytes
+    private static final int MAX_EVENT_LENGTH = 1 << 30;
 
     private final EventHeaderDeserializer eventHeaderDeserializer;
     private final EventDataDeserializer defaultEventDataDeserializer;
@@ -426,10 +429,10 @@ public class EventDeserializer {
      * through {@link #setChecksumType(ChecksumType)} applies.
      */
     private ByteArrayInputStream readVerifiedEvent(ByteArrayInputStream inputStream) throws IOException {
-        byte[] event = readEvent(inputStream);
-        boolean formatDescription =
+        final var event = readEvent(inputStream);
+        final var formatDescription =
             EventType.byEventNumber(event[EVENT_TYPE_OFFSET] & 0xFF) == EventType.FORMAT_DESCRIPTION;
-        boolean hasChecksum = formatDescription ? formatDescriptionHasChecksum(event) :
+        final var hasChecksum = formatDescription ? formatDescriptionHasChecksum(event) :
             checksumLength == ChecksumType.CRC32.getLength();
         if (hasChecksum) {
             verifyCrc32(event, formatDescription);
@@ -438,17 +441,18 @@ public class EventDeserializer {
     }
 
     /**
-     * Reads the bytes of the next event. Its length comes from its header, which is not verified yet, so the buffer
-     * grows as the bytes arrive instead of being allocated for that length at once.
+     * Reads the bytes of the next event. Its length comes from its header, which is not verified yet (a corrupted
+     * length would be caught by the subsequent checksum check), so the buffer grows as the bytes arrive instead of
+     * being allocated for that length at once.
      */
     private byte[] readEvent(ByteArrayInputStream inputStream) throws IOException {
         inputStream.fill(eventStart, 0, eventStart.length);
-        long eventLength = readUnsignedInt(eventStart, EVENT_LENGTH_OFFSET);
-        if (eventLength < eventStart.length || eventLength > Integer.MAX_VALUE) {
+        final var eventLength = readUnsignedInt(eventStart, EVENT_LENGTH_OFFSET);
+        if (eventLength < eventStart.length || eventLength > MAX_EVENT_LENGTH) {
             throw new IOException("Invalid event length " + eventLength);
         }
-        byte[] event = Arrays.copyOf(eventStart, (int) Math.min(eventLength, INITIAL_EVENT_BUFFER_LENGTH));
-        int length = eventStart.length;
+        var event = Arrays.copyOf(eventStart, (int) Math.min(eventLength, INITIAL_EVENT_BUFFER_LENGTH));
+        var length = eventStart.length;
         while (length < eventLength) {
             if (length == event.length) {
                 event = Arrays.copyOf(event, (int) Math.min(eventLength, 2L * event.length));
@@ -468,20 +472,20 @@ public class EventDeserializer {
      */
     private static boolean formatDescriptionHasChecksum(byte[] event) throws IOException {
         // binlog version (2), server version (50), creation time (4) and header length (1), then a length per type
-        int ownDataLengthOffset = V4_HEADER_LENGTH + 57 + EventType.FORMAT_DESCRIPTION.ordinal() - 1;
+        final var ownDataLengthOffset = V4_HEADER_LENGTH + 57 + EventType.FORMAT_DESCRIPTION.getEventNumber() - 1;
         if (event.length <= ownDataLengthOffset) {
             throw new IOException("FORMAT_DESCRIPTION event of " + event.length + " bytes is too short");
         }
-        int algorithmOffset = V4_HEADER_LENGTH + (event[ownDataLengthOffset] & 0xFF);
+        final var algorithmOffset = V4_HEADER_LENGTH + (event[ownDataLengthOffset] & 0xFF);
         if (algorithmOffset >= event.length) {
             return false;
         }
-        int algorithm = event[algorithmOffset] & 0xFF;
+        final var algorithm = event[algorithmOffset] & 0xFF;
         return algorithm != 0 && algorithm != 255;
     }
 
     private void verifyCrc32(byte[] event, boolean formatDescription) throws IOException {
-        int checksumOffset = event.length - ChecksumType.CRC32.getLength();
+        final var checksumOffset = event.length - ChecksumType.CRC32.getLength();
         if (checksumOffset < V4_HEADER_LENGTH) {
             throw new IOException("Event of " + event.length + " bytes is too short for a header and a checksum");
         }
@@ -495,9 +499,9 @@ public class EventDeserializer {
         } else {
             crc32.update(event, 0, checksumOffset);
         }
-        long storedChecksum = readUnsignedInt(event, checksumOffset);
+        final var storedChecksum = readUnsignedInt(event, checksumOffset);
         if (crc32.getValue() != storedChecksum) {
-            EventHeader eventHeader = eventHeaderDeserializer.deserialize(new ByteArrayInputStream(event));
+            final var eventHeader = eventHeaderDeserializer.deserialize(new ByteArrayInputStream(event));
             throw new EventChecksumMismatchException(eventHeader, storedChecksum, crc32.getValue());
         }
     }
