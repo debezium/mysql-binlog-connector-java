@@ -76,6 +76,17 @@ public class QueryEventDataDeserializerTest {
     }
 
     @Test
+    public void testEucKrReadsCp949ExtensionLikeTheServer() throws IOException {
+        // MySQL and MariaDB accept the CP949 extension in euckr, which holds 8,822 of the 11,172 Hangul syllables,
+        // such as 똠 (8c 63) and 갂 (81 41), next to the 2,350 syllables of KS X 1001, such as 양 (be e7)
+        byte[] sql = concat("create table `".getBytes(StandardCharsets.US_ASCII), bytes(0x8c, 0x63, 0xbe, 0xe7),
+            "` (`".getBytes(StandardCharsets.US_ASCII), bytes(0x81, 0x41), "` int)".getBytes(StandardCharsets.US_ASCII));
+
+        assertEquals(deserializer.deserialize(event(bytes(4, 19, 0, 19, 0, 255, 0), "test", sql)).getSql(),
+            "create table `똠양` (`갂` int)");
+    }
+
+    @Test
     public void testUnsignedLittleEndianCollationIds() throws IOException {
         // gb18030_chinese_ci (248) and MariaDB euckr_korean_nopad_ci (1043).
         byte[] gb18030 = bytes(4, 248, 0, 248, 0, 255, 0);

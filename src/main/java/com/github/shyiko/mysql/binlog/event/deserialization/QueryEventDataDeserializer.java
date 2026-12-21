@@ -199,7 +199,7 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
             case 14, 23, 50, 51, 52, 1074, 1075 -> "windows-1251";
             case 16, 71, 1040, 1095 -> "ISO-8859-8";
             case 18, 89, 1042, 1113 -> "TIS-620";
-            case 19, 85, 1043, 1109 -> "EUC-KR";
+            case 19, 85, 1043, 1109 -> "x-windows-949"; // euckr, which also accepts the CP949 extension
             case 20, 41, 42, 79, 1065, 1103 -> "ISO-8859-13"; // latin7
             case 22, 75, 1046, 1099 -> "KOI8-U";
             case 24, 86, 1048, 1110 -> "GB2312";
