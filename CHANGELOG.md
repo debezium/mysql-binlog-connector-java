@@ -6,9 +6,12 @@
   server records a statement as the client sent it and names the client charset in the event, but the
   statement was decoded as UTF-8, so identifiers, comments and literals from a session in another
   charset, such as `euckr` or `latin1`, were mangled. `euckr` is read as CP949, whose extended Hangul
-  the server also accepts. A statement that the server rewrites in UTF-8, such as the `CREATE TABLE`
-  of a `CREATE TABLE ... SELECT`, is read as UTF-8 when it is not valid in the client charset. The
-  database name is still decoded as UTF-8.
+  the server also accepts. A character set introducer such as `_utf8mb4` overrides the client charset
+  for the quoted string that follows it. The database name is still decoded as UTF-8.
+  MySQL can rewrite `CREATE TABLE ... SELECT` in UTF-8 while recording the client charset
+  (MySQL bugs #59124 and #73091). Such a statement is read as UTF-8 when it is not valid in the
+  client charset, leaving out strings with an introducer. If the bytes are valid in both encodings,
+  the reader uses the declared charset and can misread the generated identifiers.
 - Keep a client disconnected after `disconnect()` (debezium/dbz#3092). A client that was
   disconnected right after `connect(timeout)` returned, or from `LifecycleListener.onConnect`, could
   be left with a keepalive thread that reconnected it one keepalive interval later. The keepalive

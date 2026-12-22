@@ -6,6 +6,7 @@ import org.testng.annotations.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 
 import static org.testng.Assert.assertEquals;
@@ -117,16 +118,130 @@ public class QueryEventDataDeserializerTest {
     }
 
     @Test
+    public void testIntroducerAppliesOnlyToTheFollowingQuotedLiteral() throws IOException {
+        byte[] latin1 = bytes(4, 8, 0, 255, 0, 255, 0);
+        String prefix = "create table t (`café` varchar(40) default _UtF8Mb4 '";
+        String suffix = "' comment 'café')";
+        byte[] sql = concat(prefix.getBytes(StandardCharsets.ISO_8859_1), "한글".getBytes(StandardCharsets.UTF_8),
+            suffix.getBytes(StandardCharsets.ISO_8859_1));
+        assertEquals(deserializer.deserialize(event(latin1, "test", sql)).getSql(), prefix + "한글" + suffix);
+
+        Charset cp949 = Charset.forName("x-windows-949");
+        byte[] euckr = bytes(4, 19, 0, 19, 0, 255, 0);
+        byte[] mixed = concat("select `번호`, _utf8mb4'".getBytes(cp949), "한글".getBytes(StandardCharsets.UTF_8),
+            "', '번호'".getBytes(cp949));
+        assertEquals(deserializer.deserialize(event(euckr, "test", mixed)).getSql(),
+            "select `번호`, _utf8mb4'한글', '번호'");
+    }
+
+    @Test
+    public void testSeveralIntroducersInUtf8Session() throws IOException {
+        byte[] sql = concat("select _latin1'".getBytes(StandardCharsets.US_ASCII), bytes(0xe9, 0x80, 0x81),
+            "', _euckr \"".getBytes(StandardCharsets.US_ASCII), bytes(0x8c, 0x63, 0xbe, 0xe7),
+            "\", '한글'".getBytes(StandardCharsets.UTF_8));
+        assertEquals(deserializer.deserialize(event(bytes(4, 255, 0, 255, 0, 255, 0), "test", sql)).getSql(),
+            "select _latin1'é€\u0081', _euckr \"똠양\", '한글'");
+    }
+
+    @Test
+    public void testIntroducerLookalikesAreNotLiterals() throws IOException {
+        String sql = "select 'a\\' _latin1\"é\"', 'a''_latin1\"é\"', `_latin1'é'`, \"_latin1'é'\", " +
+            "/* _latin1'é' */ x_latin1'é', t._latin1 'é', @_latin1 'é', _unknown'é', " +
+            "_latin1 X'E9', # _latin1'é'\n" +
+            "-- _latin1'é'\n'é', _utf8mb4'한글'";
+        assertEquals(deserializer.deserialize(event(bytes(), "test", sql)).getSql(), sql);
+    }
+
+    @Test
+    public void testIntroducedLiteralPreservesQuotesAndEscapes() throws IOException {
+        byte[] latin1 = bytes(4, 8, 0, 8, 0, 255, 0);
+        String sql = "select _utf8mb4 /* comment */ '한''글\\'한글', _utf8\"한글\", _utf8'한글'";
+        assertEquals(deserializer.deserialize(event(latin1, "test", sql)).getSql(), sql);
+    }
+
+    @Test
+    public void testIncompleteSqlModeAndUnterminatedLiteral() throws IOException {
+        byte[] truncated = bytes(1, 4, 8, 0, 8, 0, 8, 0);
+        assertEquals(deserializer.deserialize(event(truncated, "test", "select 'é'")).getSql(), "select 'é'");
+        String sql = "select _latin1'é', _latin1'é\\";
+        assertEquals(deserializer.deserialize(event(bytes(), "test", sql)).getSql(),
+            "select _latin1'Ã©', _latin1'é\\");
+    }
+
+    @Test
+    public void testSqlModeControlsLiteralBoundariesAndIsLocalToTheEvent() throws IOException {
+        // ANSI_QUOTES and NO_BACKSLASH_ESCAPES, followed by the client character set and time zone.
+        byte[] status = concat(bytes(1, 4, 0, 16, 0, 0, 0, 0, 0), bytes(4, 8, 0, 8, 0, 255, 0),
+            variable(5, "+09:00"));
+        String sql = "select '\\', _utf8'한글', _utf8\"é\"";
+        QueryEventData data = deserializer.deserialize(event(status, "test", sql));
+        assertEquals(data.getSql(), "select '\\', _utf8'한글', _utf8\"Ã©\"");
+        assertEquals(data.getTimeZone(), "+09:00");
+        assertEquals(deserializer.deserialize(event(bytes(4, 8, 0, 8, 0, 255, 0), "test",
+            "select _utf8\"é\"")).getSql(), "select _utf8\"é\"");
+    }
+
+    @Test
+    public void testShiftJisTrailByteDoesNotEscapeTheClosingQuote() throws IOException {
+        // 表 ends in 0x5c in Shift_JIS.
+        byte[] sql = concat("select '表', _utf8mb3'".getBytes(Charset.forName("Shift_JIS")),
+            "한글'".getBytes(StandardCharsets.UTF_8));
+        assertEquals(deserializer.deserialize(event(bytes(4, 13, 0, 13, 0, 255, 0), "test", sql)).getSql(),
+            "select '表', _utf8mb3'한글'");
+    }
+
+    @Test
     public void testServerWrittenUtf8StatementInMultibyteClientCharset() throws IOException {
         // CREATE TABLE ... SELECT in an EUC-KR session: the server writes the statement with UTF-8 identifiers.
         byte[] eucKr = bytes(4, 19, 0, 19, 0, 255, 0);
         String sql = "CREATE TABLE `복사` (\n  `이름` varchar(10) DEFAULT NULL COMMENT '설명'\n)";
 
         assertEquals(deserializer.deserialize(event(eucKr, "d", sql)).getSql(), sql);
+        String asciiDefault = "CREATE TABLE `복사` (`이름` varchar(10) DEFAULT _utf8mb4'foo' COMMENT '설명')";
+        assertEquals(deserializer.deserialize(event(eucKr, "d", asciiDefault)).getSql(), asciiDefault);
         // big5, ujis, sjis, gb2312, cp932 and eucjpms sessions
         for (int collation : new int[] { 1, 12, 13, 24, 95, 97 }) {
             assertEquals(deserializer.deserialize(event(bytes(4, collation, 0, 33, 0, 255, 0), "d", sql)).getSql(), sql);
         }
+    }
+
+    @Test
+    public void testServerWrittenUtf8StatementWithIntroducedLiterals() throws IOException {
+        // MySQL 8.4 writes identifiers in UTF-8 and literals of a CHECK constraint or an expression default in
+        // the character set of the connection, with an introducer.
+        String prefix = "CREATE TABLE `복사일` (`c` varchar(20), `번호` int, CHECK ((`c` <> ";
+        String suffix = "'))) START TRANSACTION";
+        for (int collation : new int[] { 1, 12, 13, 19, 24, 95, 97 }) {
+            byte[] status = bytes(4, collation, 0, 45, 0, 255, 0);
+            byte[] utf8 = (prefix + "_utf8mb4'서울" + suffix).getBytes(StandardCharsets.UTF_8);
+            assertEquals(deserializer.deserialize(event(status, "d", utf8)).getSql(), prefix + "_utf8mb4'서울" + suffix);
+
+            byte[] euckr = concat((prefix + "_euckr'").getBytes(StandardCharsets.UTF_8),
+                "서울".getBytes(Charset.forName("x-windows-949")), suffix.getBytes(StandardCharsets.UTF_8));
+            assertEquals(deserializer.deserialize(event(status, "d", euckr)).getSql(), prefix + "_euckr'서울" + suffix);
+        }
+    }
+
+    @Test
+    public void testLiteralThatIsNotDecodedDoesNotHideServerWrittenStatement() throws IOException {
+        for (String name : new String[] { "binary", "utf16" }) {
+            byte[] sql = concat(("CREATE TABLE `복사일` (c blob DEFAULT (_" + name + "'").getBytes(StandardCharsets.UTF_8),
+                bytes(0xff, 0xfe), "'), `번호` int)".getBytes(StandardCharsets.UTF_8));
+            assertEquals(deserializer.deserialize(event(bytes(4, 19, 0, 19, 0, 255, 0), "d", sql)).getSql(),
+                "CREATE TABLE `복사일` (c blob DEFAULT (_" + name + "'\uFFFD\uFFFD'), `번호` int)");
+        }
+    }
+
+    @Test
+    public void testIntroducerInExecutableComment() throws IOException {
+        String sql = "create table t (c int /*!80016 check ('é' <> _utf8mb4'한글') */, /*M!100301 " +
+            "d varchar(9) default _utf8mb4'한글' */ /* _utf8mb4'é' */ e int comment 'é')";
+        byte[] bytes = concat("create table t (c int /*!80016 check ('é' <> _utf8mb4'".getBytes(StandardCharsets.ISO_8859_1),
+            "한글".getBytes(StandardCharsets.UTF_8),
+            "') */, /*M!100301 d varchar(9) default _utf8mb4'".getBytes(StandardCharsets.ISO_8859_1),
+            "한글".getBytes(StandardCharsets.UTF_8),
+            "' */ /* _utf8mb4'é' */ e int comment 'é')".getBytes(StandardCharsets.ISO_8859_1));
+        assertEquals(deserializer.deserialize(event(bytes(4, 8, 0, 8, 0, 255, 0), "d", bytes)).getSql(), sql);
     }
 
     @Test
