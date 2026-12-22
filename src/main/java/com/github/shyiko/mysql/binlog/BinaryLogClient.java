@@ -15,7 +15,6 @@
  */
 package com.github.shyiko.mysql.binlog;
 
-import com.github.shyiko.mysql.binlog.event.AnnotateRowsEventData;
 import com.github.shyiko.mysql.binlog.event.Event;
 import com.github.shyiko.mysql.binlog.event.EventHeader;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
@@ -1564,10 +1563,13 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
             EventHeaderV4 eventHeader = (EventHeaderV4) event.getHeader();
             transactionStartPosition = eventHeader.getPosition();
             transactionStartFilename = binlogFilename;
+            if (EventDataWrapper.internal(event.getData()) instanceof MariadbGtidEventData mariadbGtid) {
+                tx = !mariadbGtid.isStandalone();
+            }
         }
         else if (eventType == EventType.QUERY) {
             QueryEventData queryEventData = (QueryEventData) EventDataWrapper.internal(event.getData());
-            if ("BEGIN".equals(queryEventData.getSql())) {
+            if (isTransactionStart(queryEventData.getSql())) {
                 tx = true;
                 if (transactionStartFilename == null) {
                     EventHeaderV4 eventHeader = (EventHeaderV4) event.getHeader();
@@ -1593,14 +1595,14 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
     // visible for testing
     void updateNonGtidTransactionStateAfterEvent(Event event) {
         EventType eventType = event.getHeader().getEventType();
-        if (eventType == EventType.XID || eventType == EventType.TRANSACTION_PAYLOAD) {
+        if (eventType == EventType.XID || eventType == EventType.XA_PREPARE ||
+            eventType == EventType.TRANSACTION_PAYLOAD) {
             clearNonGtidTransactionState();
         }
         else if (eventType == EventType.QUERY) {
             QueryEventData queryEventData = (QueryEventData) EventDataWrapper.internal(event.getData());
             String sql = queryEventData.getSql();
-            if ("COMMIT".equals(sql) || "ROLLBACK".equals(sql) ||
-                (!"BEGIN".equals(sql) && !tx)) {
+            if (isTransactionEnd(sql) || (!isTransactionStart(sql) && !tx)) {
                 clearNonGtidTransactionState();
             }
         }
@@ -1629,6 +1631,7 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                 gtid = gtidTaggedEventData.getMySqlGtid();
                 break;
             case XID:
+            case XA_PREPARE: // ends the group of XA PREPARE, and of XA COMMIT ... ONE PHASE
                 commitGtid();
                 tx = false;
                 break;
@@ -1640,18 +1643,12 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                 }
                 commitGtid(sql);
                 break;
-            case ANNOTATE_ROWS:
-                AnnotateRowsEventData annotateRowsEventData = (AnnotateRowsEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
-                sql = annotateRowsEventData.getRowsQuery();
-                if (sql == null) {
-                    break;
-                }
-                commitGtid(sql);
-                break;
             case MARIADB_GTID:
                 MariadbGtidEventData mariadbGtidEventData = (MariadbGtidEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
                 mariadbGtidEventData.setServerId(eventHeader.getServerId());
                 gtid = mariadbGtidEventData.toString();
+                // MariaDB does not write BEGIN. The flags tell whether a transaction or a single statement follows.
+                tx = !mariadbGtidEventData.isStandalone();
                 break;
             case MARIADB_GTID_LIST:
                 MariadbGtidListEventData mariadbGtidListEventData = (MariadbGtidListEventData) EventDeserializer.EventDataWrapper.internal(event.getData());
@@ -1665,10 +1662,10 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
     }
 
     protected void commitGtid(String sql) {
-        if ("BEGIN".equals(sql)) {
+        if (isTransactionStart(sql)) {
             tx = true;
         } else
-        if ("COMMIT".equals(sql) || "ROLLBACK".equals(sql)) {
+        if (isTransactionEnd(sql)) {
             commitGtid();
             tx = false;
         } else
@@ -1676,6 +1673,14 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
             // auto-commit query, likely DDL
             commitGtid();
         }
+    }
+
+    private static boolean isTransactionStart(String sql) {
+        return "BEGIN".equals(sql) || sql != null && sql.startsWith("XA START ");
+    }
+
+    private static boolean isTransactionEnd(String sql) {
+        return "COMMIT".equals(sql) || "ROLLBACK".equals(sql);
     }
 
     private void commitGtid() {
