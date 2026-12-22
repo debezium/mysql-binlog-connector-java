@@ -19,6 +19,8 @@ import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -48,65 +50,79 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
         eventData.setExecutionTime(inputStream.readLong(4));
         inputStream.skip(1); // length of the name of the database
         eventData.setErrorCode(inputStream.readInteger(2));
-        eventData.setTimeZone(readTimeZone(inputStream.read(inputStream.readInteger(2)))); // status variables block
+        int statusLength = inputStream.readInteger(2);
+        StatusVariables status = readStatusVariables(inputStream.read(statusLength));
+        eventData.setTimeZone(status.timeZone());
         eventData.setDatabase(inputStream.readZeroTerminatedString());
-        eventData.setSql(inputStream.readString(inputStream.available()));
+        eventData.setSql(QueryEventSqlDecoder.decode(inputStream.read(inputStream.available()),
+            status.clientCollation(), status.sqlMode()));
         return eventData;
     }
 
+    private record StatusVariables(int clientCollation, long sqlMode, String timeZone) {
+    }
+
     /**
-     * Reads the time zone from the status variables. The server writes the variables that can precede the time zone
-     * first, and they are skipped. An unknown variable ends the search, as the length of its value is not known.
-     *
-     * @return the time zone, or null if the status variables do not contain it
+     * The server writes the client charset before the time zone. Stop at unknown variables, whose length is
+     * not known, but keep any charset already read. Older events without a charset retain the UTF-8 default.
      */
-    // visible for testing
-    static String readTimeZone(byte[] statusVariables) {
-        int position = 0;
-        while (position < statusVariables.length) {
-            int code = statusVariables[position++] & 0xFF;
+    private static StatusVariables readStatusVariables(byte[] statusVariables) {
+        ByteBuffer status = ByteBuffer.wrap(statusVariables).order(ByteOrder.LITTLE_ENDIAN);
+        int clientCollation = 0;
+        long sqlMode = 0;
+        String timeZone = null;
+        scan:
+        while (status.hasRemaining()) {
+            int code = Byte.toUnsignedInt(status.get());
+            int skip;
             switch (code) {
-                case Q_FLAGS2_CODE:
-                case Q_AUTO_INCREMENT:
-                case Q_MASTER_DATA_WRITTEN_CODE:
-                    position += 4;
-                    break;
-                case Q_SQL_MODE_CODE:
-                case Q_TABLE_MAP_FOR_UPDATE_CODE:
-                    position += 8;
-                    break;
-                case Q_CHARSET_CODE:
-                    position += 6;
-                    break;
-                case Q_LC_TIME_NAMES_CODE:
-                case Q_CHARSET_DATABASE_CODE:
-                    position += 2;
-                    break;
-                case Q_CHARACTER_SET_COLLATIONS:
-                    // a count of pairs of a charset and a collation, two bytes each
-                    if (position >= statusVariables.length) {
-                        return null;
+                case Q_FLAGS2_CODE, Q_AUTO_INCREMENT, Q_MASTER_DATA_WRITTEN_CODE -> skip = 4;
+                case Q_TABLE_MAP_FOR_UPDATE_CODE -> skip = 8;
+                case Q_LC_TIME_NAMES_CODE, Q_CHARSET_DATABASE_CODE -> skip = 2;
+                case Q_SQL_MODE_CODE -> {
+                    if (status.remaining() < Long.BYTES) {
+                        break scan;
                     }
-                    position += 1 + (statusVariables[position] & 0xFF) * 4;
-                    break;
-                case Q_CATALOG_CODE:
-                case Q_CATALOG_NZ_CODE:
-                case Q_TIME_ZONE_CODE:
-                    // a length and a name, followed by a terminating zero for the old catalog variable
-                    if (position >= statusVariables.length) {
-                        return null;
+                    sqlMode = status.getLong();
+                    continue;
+                }
+                case Q_CHARSET_CODE -> {
+                    // Three collation IDs: character_set_client, collation_connection, collation_server.
+                    if (status.remaining() < 6) {
+                        break scan;
                     }
-                    int length = statusVariables[position++] & 0xFF;
+                    clientCollation = Short.toUnsignedInt(status.getShort());
+                    skip = 4;
+                }
+                case Q_CHARACTER_SET_COLLATIONS -> {
+                    // Each pair contains a two-byte charset and a two-byte collation.
+                    if (!status.hasRemaining()) {
+                        break scan;
+                    }
+                    skip = Byte.toUnsignedInt(status.get()) * 4;
+                }
+                case Q_CATALOG_CODE, Q_CATALOG_NZ_CODE, Q_TIME_ZONE_CODE -> {
+                    if (!status.hasRemaining()) {
+                        break scan;
+                    }
+                    int length = Byte.toUnsignedInt(status.get());
                     if (code == Q_TIME_ZONE_CODE) {
-                        return position + length <= statusVariables.length ?
-                            new String(statusVariables, position, length, StandardCharsets.US_ASCII) : null;
+                        if (length <= status.remaining()) {
+                            timeZone = new String(statusVariables, status.position(), length, StandardCharsets.US_ASCII);
+                        }
+                        break scan;
                     }
-                    position += length + (code == Q_CATALOG_CODE ? 1 : 0);
-                    break;
-                default:
-                    return null;
+                    skip = length + (code == Q_CATALOG_CODE ? 1 : 0);
+                }
+                default -> {
+                    break scan;
+                }
             }
+            if (skip > status.remaining()) {
+                break;
+            }
+            status.position(status.position() + skip);
         }
-        return null;
+        return new StatusVariables(clientCollation, sqlMode, timeZone);
     }
 }
