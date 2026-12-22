@@ -52,6 +52,14 @@ public class MariadbGtidEventData implements EventData {
         this.flags = flags;
     }
 
+    /**
+     * @return true if the event group consists of one statement, such as DDL or XA COMMIT; false if it is a
+     * transaction that ends with its own event (XID, COMMIT, ROLLBACK or XA_PREPARE)
+     */
+    public boolean isStandalone() {
+        return (flags & FL_STANDALONE) != 0;
+    }
+
     @Override
     public String toString() {
         return domainId + "-" + serverId + "-" + sequence;
