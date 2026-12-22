@@ -25,7 +25,6 @@ import com.github.shyiko.mysql.binlog.event.MariadbGtidEventData;
 import com.github.shyiko.mysql.binlog.event.MariadbGtidListEventData;
 import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.RotateEventData;
-import com.github.shyiko.mysql.binlog.event.deserialization.AnnotateRowsEventDataDeserializer;
 import com.github.shyiko.mysql.binlog.event.deserialization.ChecksumType;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventChecksumMismatchException;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDataDeserializationException;
@@ -151,6 +150,8 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
     protected final Object gtidSetAccessLock = new Object();
     private boolean gtidSetFallbackToPurged;
     private boolean gtidEnabled = false;
+    // MariaDB streams from the binlog position while no GTID is known, even if GTID is enabled.
+    private volatile boolean streamingFromPosition;
     private boolean useBinlogFilenamePositionInGtidMode;
     protected Object gtid;
     private boolean tx;
@@ -750,6 +751,7 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                     new ServerFactsReader(this::queryRows, databaseVersion).read() : null;
                 gtid = null;
                 tx = false;
+                streamingFromPosition = false;
                 eventSeenSinceConnect = false;
                 requestBinaryLogStream();
             } catch (IOException e) {
@@ -787,6 +789,9 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                 ensureEventDataDeserializer(EventType.QUERY, QueryEventDataDeserializer.class);
                 if (!databaseVersion.isMariaDb()) {
                     ensureEventDataDeserializer(EventType.HEARTBEAT_V2, HeartbeatV2EventDataDeserializer.class);
+                } else {
+                    // tells whether a transaction follows, with and without GTID
+                    ensureEventDataDeserializer(EventType.MARIADB_GTID, MariadbGtidEventDataDeserializer.class);
                 }
                 synchronized (gtidSetAccessLock) {
                     if (this.gtidEnabled) {
@@ -1026,6 +1031,7 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
                 dumpBinaryLogCommand = new DumpBinaryLogCommand(serverId, "", 0L, isUseSendAnnotateRowsEvent());
             } else {
                 // gtidSet is null or empty: no known GTID position yet, fall back to binlog file/position
+                streamingFromPosition = true;
                 dumpBinaryLogCommand = new DumpBinaryLogCommand(serverId, binlogFilename, binlogPosition, isUseSendAnnotateRowsEvent());
             }
         }
@@ -1052,7 +1058,6 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
     protected void ensureGtidEventDataDeserializer() {
         ensureEventDataDeserializer(EventType.GTID, GtidEventDataDeserializer.class);
         ensureEventDataDeserializer(EventType.QUERY, QueryEventDataDeserializer.class);
-        ensureEventDataDeserializer(EventType.ANNOTATE_ROWS, AnnotateRowsEventDataDeserializer.class);
         ensureEventDataDeserializer(EventType.MARIADB_GTID, MariadbGtidEventDataDeserializer.class);
         ensureEventDataDeserializer(EventType.MARIADB_GTID_LIST, MariadbGtidListEventDataDeserializer.class);
     }
@@ -1551,7 +1556,7 @@ public class BinaryLogClient implements BinaryLogClientMXBean {
     // visible for testing
     void updateNonGtidTransactionStateBeforeEvent(Event event) {
         synchronized (gtidSetAccessLock) {
-            if (gtidEnabled) {
+            if (gtidEnabled && !streamingFromPosition) {
                 return;
             }
         }
