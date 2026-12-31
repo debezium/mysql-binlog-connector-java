@@ -26,6 +26,7 @@ public class QueryEventData implements EventData {
     private String database;
     private String sql;
     private String timeZone;
+    private Integer microseconds;
 
     public long getThreadId() {
         return threadId;
@@ -81,6 +82,21 @@ public class QueryEventData implements EventData {
         this.timeZone = timeZone;
     }
 
+    /**
+     * @return the microseconds of the time at which the statement started, from 0 to 999999. Together with the seconds
+     * in the {@link EventHeader#getTimestamp() timestamp} of the event header, this is the time that functions such as
+     * {@code CURRENT_TIMESTAMP} return in the statement. MySQL records it only when the statement uses fractional
+     * seconds. Null if the event does not contain it, or if it follows a status variable that is not known, whose
+     * length cannot be determined.
+     */
+    public Integer getMicroseconds() {
+        return microseconds;
+    }
+
+    public void setMicroseconds(Integer microseconds) {
+        this.microseconds = microseconds;
+    }
+
     @Override
     public String toString() {
         final StringBuilder sb = new StringBuilder();
@@ -92,6 +108,9 @@ public class QueryEventData implements EventData {
         sb.append(", sql='").append(sql).append('\'');
         if (timeZone != null) {
             sb.append(", timeZone='").append(timeZone).append('\'');
+        }
+        if (microseconds != null) {
+            sb.append(", microseconds=").append(microseconds);
         }
         sb.append('}');
         return sb.toString();
