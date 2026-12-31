@@ -48,11 +48,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import com.github.shyiko.mysql.binlog.event.AnnotateRowsEventData;
 import com.github.shyiko.mysql.binlog.event.Event;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
 import com.github.shyiko.mysql.binlog.event.GtidEventData;
 import com.github.shyiko.mysql.binlog.event.GtidTaggedEventData;
+import com.github.shyiko.mysql.binlog.event.MariadbGtidEventData;
 import com.github.shyiko.mysql.binlog.event.MySqlGtid;
 import com.github.shyiko.mysql.binlog.event.QueryEventData;
 import com.github.shyiko.mysql.binlog.event.XidEventData;
@@ -958,6 +960,124 @@ public class BinaryLogClientTest {
         assertNotNull(uuidSet, "GtidSet must contain an untagged entry for " + uuid);
         // Interval 1-1 and 2-2 should be merged to 1-2
         assertEquals(uuidSet.getIntervals().get(0).getEnd(), 2L);
+    }
+
+    private static final String XA_ID = "X'31',X'',1";
+
+    @DataProvider
+    public Object[][] mySqlTransactions() {
+        // events after the GTID event, as MySQL 8.4 writes them; only the last one completes the transaction
+        Event rows = new Event(headerOf(EventType.EXT_WRITE_ROWS), null);
+        Event xid = new Event(headerOf(EventType.XID), new XidEventData());
+        Event xaPrepare = new Event(headerOf(EventType.XA_PREPARE), null);
+        return new Object[][] {
+            { "XA PREPARE", List.of(query("XA START " + XA_ID), rows, query("XA END " + XA_ID), xaPrepare) },
+            { "XA COMMIT", List.of(query("XA COMMIT " + XA_ID)) },
+            { "XA ROLLBACK", List.of(query("XA ROLLBACK " + XA_ID)) },
+            { "savepoint", List.of(query("BEGIN"), rows, query("SAVEPOINT `a`"), rows, xid) },
+            { "non-transactional", List.of(query("BEGIN"), rows, query("COMMIT")) },
+            { "DDL", List.of(query("create table t (id int)")) }
+        };
+    }
+
+    @Test(dataProvider = "mySqlTransactions")
+    public void testMySqlGtidIsAddedAtTheEndOfTheTransaction(String name, List<Event> events) {
+        String uuid = "00000000-0000-0000-0000-000000000001";
+        BinaryLogClient client = new BinaryLogClient("localhost", 3306, "root", "mysql");
+        client.setGtidSet(uuid + ":1");
+        // The GTID of a second transaction checks that the first one leaves no state behind.
+        for (int n = 2; n <= 3; n++) {
+            Event gtid = new Event(headerOf(EventType.GTID), new GtidEventData(
+                MySqlGtid.fromString(uuid + ":" + n), (byte) 0, 0L, 0L, 0L, 0L, 0L, 0, 0));
+            assertGtidIsAddedByTheLastEvent(client, gtid, events, uuid + ":1-" + n);
+        }
+    }
+
+    @DataProvider
+    public Object[][] mariaDbTransactions() {
+        // events after the GTID event, as MariaDB 11.4 writes them, and whether that event is standalone
+        Event rows = new Event(headerOf(EventType.WRITE_ROWS), null);
+        Event xid = new Event(headerOf(EventType.XID), new XidEventData());
+        Event xaPrepare = new Event(headerOf(EventType.XA_PREPARE), null);
+        AnnotateRowsEventData annotation = new AnnotateRowsEventData();
+        annotation.setRowsQuery("insert into t values (1)");
+        Event annotate = new Event(headerOf(EventType.ANNOTATE_ROWS), annotation);
+        return new Object[][] {
+            { "transaction", false, List.of(annotate, rows, annotate, rows, xid) },
+            { "savepoint", false, List.of(rows, query("SAVEPOINT `a`"), rows, xid) },
+            { "CREATE TABLE ... SELECT", false, List.of(query("CREATE TABLE `t` (`id` int(11))"), annotate, rows, xid) },
+            { "statement format", false, List.of(query("insert into t values (1)"), xid) },
+            { "non-transactional", false, List.of(annotate, rows, query("COMMIT")) },
+            { "XA PREPARE", false, List.of(annotate, rows, query("XA END " + XA_ID), xaPrepare) },
+            { "XA COMMIT", true, List.of(query("XA COMMIT " + XA_ID)) },
+            { "XA ROLLBACK", true, List.of(query("XA ROLLBACK " + XA_ID)) },
+            { "DDL", true, List.of(query("create table t (id int)")) }
+        };
+    }
+
+    @Test(dataProvider = "mariaDbTransactions")
+    public void testMariaDbGtidIsAddedAtTheEndOfTheTransaction(String name, boolean standalone, List<Event> events) {
+        BinaryLogClient client = new BinaryLogClient("localhost", 3306, "root", "mysql");
+        client.setGtidSet("0-1-1");
+        for (int n = 2; n <= 3; n++) {
+            assertGtidIsAddedByTheLastEvent(client, mariaDbGtid(n, standalone), events, "0-1-" + n);
+        }
+    }
+
+    private static void assertGtidIsAddedByTheLastEvent(BinaryLogClient client, Event gtid, List<Event> events,
+                                                        String expected) {
+        String before = client.getGtidSet();
+        client.updateGtidSet(gtid);
+        for (Event event : events) {
+            assertEquals(client.getGtidSet(), before, "before " + event);
+            client.updateGtidSet(event);
+        }
+        assertEquals(client.getGtidSet(), expected);
+    }
+
+    @Test
+    public void testKeepAliveRewindsIncompleteXaTransaction() {
+        assertRewindsUntilLastEvent(List.of(query("XA START " + XA_ID), new Event(headerOf(EventType.EXT_WRITE_ROWS), null),
+            query("XA END " + XA_ID), new Event(headerOf(EventType.XA_PREPARE), null)));
+    }
+
+    @Test
+    public void testKeepAliveRewindsIncompleteMariaDbTransaction() {
+        assertRewindsUntilLastEvent(List.of(mariaDbGtid(2, false), new Event(headerOf(EventType.WRITE_ROWS), null),
+            query("SAVEPOINT `a`"), query("XA END " + XA_ID), new Event(headerOf(EventType.XA_PREPARE), null)));
+        assertRewindsUntilLastEvent(List.of(mariaDbGtid(2, true), query("XA COMMIT " + XA_ID)));
+    }
+
+    private static void assertRewindsUntilLastEvent(List<Event> events) {
+        BinaryLogClient client = new BinaryLogClient("localhost", 3306, "root", "mysql");
+        client.setBinlogFilename("mysql-bin.000001");
+        for (int i = 0; i < events.size(); i++) {
+            Event event = events.get(i);
+            EventHeaderV4 header = event.getHeader();
+            header.setEventLength(50);
+            header.setNextPosition(150 + i * 50);
+            client.updateNonGtidTransactionStateBeforeEvent(event);
+            client.updateNonGtidTransactionStateAfterEvent(event);
+            client.setBinlogPosition(header.getNextPosition());
+            client.rewindToTransactionStartIfNeeded();
+            assertEquals(client.getBinlogPosition(), i < events.size() - 1 ? 100L : header.getNextPosition(),
+                "after " + event);
+        }
+    }
+
+    private static Event query(String sql) {
+        QueryEventData data = new QueryEventData();
+        data.setSql(sql);
+        return new Event(headerOf(EventType.QUERY), data);
+    }
+
+    private static Event mariaDbGtid(long sequence, boolean standalone) {
+        MariadbGtidEventData data = new MariadbGtidEventData();
+        data.setSequence(sequence);
+        data.setFlags(standalone ? 1 : 2);
+        EventHeaderV4 header = headerOf(EventType.MARIADB_GTID);
+        header.setServerId(1);
+        return new Event(header, data);
     }
 
     /**

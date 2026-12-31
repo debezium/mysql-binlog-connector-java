@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- Add a GTID to the GTID set only after the whole transaction has been read (debezium/dbz#3357). The
+  GTID was added too early for an XA transaction on MySQL, and for any transaction on MariaDB that
+  contains an annotate rows event (`setUseSendAnnotateRowsEvent(true)`), a savepoint or the
+  statement of a `CREATE TABLE ... SELECT`. When the keepalive thread restored a connection in the
+  middle of such a transaction, the server skipped the rest of it. Without GTID, the reader now goes
+  back to the start of such a transaction, as it does for other transactions, so its events can
+  arrive again.
 - Keep a client disconnected after `disconnect()` (debezium/dbz#3092). A client that was
   disconnected right after `connect(timeout)` returned, or from `LifecycleListener.onConnect`, could
   be left with a keepalive thread that reconnected it one keepalive interval later. The keepalive
