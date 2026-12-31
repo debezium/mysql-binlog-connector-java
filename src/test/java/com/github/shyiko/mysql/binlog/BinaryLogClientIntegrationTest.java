@@ -267,6 +267,19 @@ public class BinaryLogClientIntegrationTest extends AbstractIntegrationTest {
     public void testDeserializationOfTIME() throws Exception {
         assertEquals(writeAndCaptureRow("time", "'1:2:3.000000'"), new Serializable[]{
             generateTime(1970, 1, 1, 1, 2, 3, 0)});
+        assertEquals(writeAndCaptureRow("time", "'-1:2:3'", "'-838:59:59'"), new Serializable[]{
+            -3723000L, -3020399000L});
+        if (mysqlVersion.isMaria) {
+            try {
+                master.execute("SET GLOBAL mysql56_temporal_format = OFF");
+                slave.execute("SET GLOBAL mysql56_temporal_format = OFF");
+                assertEquals(writeAndCaptureRow("time", "'1:2:3'", "'-1:2:3'", "'-838:59:59'"), new Serializable[]{
+                    3723000L, -3723000L, -3020399000L});
+            } finally {
+                master.execute("SET GLOBAL mysql56_temporal_format = ON");
+                slave.execute("SET GLOBAL mysql56_temporal_format = ON");
+            }
+        }
     }
 
     @Test
@@ -455,6 +468,9 @@ public class BinaryLogClientIntegrationTest extends AbstractIntegrationTest {
         try {
             assertEquals(writeAndCaptureRow(client, "datetime(6)", "'1989-03-21 01:02:03.123456'"), new Serializable[]{
                 generateTime(1989, 3, 21, 1, 2, 3, 123) * 1000 + 456});
+            assertEquals(writeAndCaptureRow(client, "time(6)",
+                "'-00:00:00.000012'", "'-00:00:00.001000'", "'-01:02:03.456789'"), new Serializable[]{
+                -12L, -1000L, -3723456789L});
         } finally {
             client.disconnect();
         }
