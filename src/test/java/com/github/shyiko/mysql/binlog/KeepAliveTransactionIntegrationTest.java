@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertTrue;
 
 /**
@@ -59,7 +60,7 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
             throw new SkipException("MySQL writes XA PREPARE to the binary log since 5.7");
         }
         master.execute("create table " + table + " (id int)");
-        BinaryLogClient client = client();
+        InterruptedClient client = new InterruptedClient();
         if (gtid) {
             client.setGtidSet(executedGtids());
         }
@@ -77,8 +78,7 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
         skipUnlessMariaDb();
         master.execute("create table first_gtid (id int)");
         String[] start = masterPosition();
-        BinaryLogClient client = new BinaryLogClient(master.hostname(), master.port(), master.username(),
-            master.password()) {
+        InterruptedClient client = new InterruptedClient() {
             @Override
             protected void setupGtidSet() throws IOException {
                 super.setupGtidSet();
@@ -87,7 +87,6 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
                 setBinlogPosition(Long.parseLong(start[1]));
             }
         };
-        configure(client);
         client.setGtidSet("");
         // Another domain, so that the GTID of the last row does not cover the first transaction.
         try {
@@ -104,18 +103,20 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
         skipUnlessMariaDb();
         master.execute("create table no_gtid (id int)");
         String[] start = masterPosition();
-        BinaryLogClient client = client();
+        InterruptedClient client = new InterruptedClient();
         client.setBinlogFilename(start[0]);
         client.setBinlogPosition(Long.parseLong(start[1]));
         client.setGtidSet("");
         assertTransactionIsReplayed(client, "no_gtid", SAVEPOINT);
+        // With a binlog file name the client does not collect GTIDs, so it keeps streaming from the position.
+        assertNull(client.getGtidSet());
     }
 
     @Test
     public void testReconnectWithCustomMariaDbGtidDeserializer() throws Exception {
         skipUnlessMariaDb();
         master.execute("create table custom_deserializer (id int)");
-        BinaryLogClient client = client();
+        InterruptedClient client = new InterruptedClient();
         EventDeserializer eventDeserializer = new EventDeserializer();
         eventDeserializer.setEventDataDeserializer(EventType.MARIADB_GTID, new NullEventDataDeserializer());
         client.setEventDeserializer(eventDeserializer);
@@ -125,7 +126,7 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
     /**
      * Runs the statements, which insert the rows 1, 2 and 3, and lets the keepalive thread reconnect at row 2.
      */
-    private void assertTransactionIsReplayed(BinaryLogClient client, String table, List<String> statements)
+    private void assertTransactionIsReplayed(InterruptedClient client, String table, List<String> statements)
         throws Exception {
         List<Integer> ids = new CopyOnWriteArrayList<>();
         CountDownLatch last = new CountDownLatch(1);
@@ -134,8 +135,7 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
                 boolean pause = !ids.contains(2);
                 rows.getRows().forEach(row -> ids.add((Integer) row[0]));
                 if (pause && ids.contains(2)) {
-                    // The keepalive thread takes a listener that is slower than its interval for a lost connection.
-                    sleep(3000);
+                    client.loseConnection();
                 }
             } else if (event.getHeader().getEventType() == EventType.XID && ids.contains(LAST)) {
                 last.countDown();
@@ -156,20 +156,6 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
 
     private void assertGtidSetIsComplete(BinaryLogClient client) throws Exception {
         assertEquals(client.getGtidSet(), executedGtids());
-    }
-
-    private BinaryLogClient client() {
-        BinaryLogClient client = new BinaryLogClient(master.hostname(), master.port(), master.username(),
-            master.password());
-        configure(client);
-        return client;
-    }
-
-    private static void configure(BinaryLogClient client) {
-        client.setServerId(client.getServerId() - 2);
-        client.setKeepAliveInterval(1000);
-        client.setHeartbeatInterval(400);
-        client.setUseSendAnnotateRowsEvent(true);
     }
 
     private void skipUnlessMariaDb() {
@@ -197,11 +183,40 @@ public class KeepAliveTransactionIntegrationTest extends AbstractIntegrationTest
         return gtids[0];
     }
 
-    private static void sleep(long millis) {
-        try {
-            Thread.sleep(millis);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    /**
+     * A client whose keepalive thread finds the connection lost only when the test says so, independent of timing.
+     */
+    private class InterruptedClient extends BinaryLogClient {
+
+        private volatile boolean lost;
+
+        InterruptedClient() {
+            super(master.hostname(), master.port(), master.username(), master.password());
+            setServerId(getServerId() - 2);
+            setKeepAliveInterval(100);
+            setUseSendAnnotateRowsEvent(true);
+        }
+
+        @Override
+        boolean isConnectionLost() {
+            return lost || !isConnected();
+        }
+
+        /**
+         * Returns when the keepalive thread has closed the connection. It reconnects after the listener returns.
+         */
+        void loseConnection() {
+            lost = true;
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+                while (isConnected() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                lost = false;
+            }
         }
     }
 }

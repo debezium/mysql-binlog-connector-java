@@ -16,6 +16,7 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
 import static org.testng.Assert.assertEquals;
@@ -88,6 +89,12 @@ public class MariadbBinaryLogClientIntegrationTest extends AbstractIntegrationTe
         client.setEventDeserializer(eventDeserializer);
         client.registerEventListener(new TraceEventListener());
         client.registerLifecycleListener(new TraceLifecycleListener());
+        List<String> gtidSetsAtAnnotateRows = new CopyOnWriteArrayList<>();
+        client.registerEventListener(event -> {
+            if (event.getHeader().getEventType() == EventType.ANNOTATE_ROWS) {
+                gtidSetsAtAnnotateRows.add(client.getGtidSet());
+            }
+        });
         client.registerEventListener(eventListener = new CountDownEventListener());
 
         master.execute(new BinaryLogClientIntegrationTest.Callback<Statement>() {
@@ -107,8 +114,10 @@ public class MariadbBinaryLogClientIntegrationTest extends AbstractIntegrationTe
             assertNotNull(gtidSet);
 
             eventListener.waitFor(AnnotateRowsEventData.class, 1, TimeUnit.SECONDS.toMillis(4));
-            gtidSet = client.getGtidSet();
-            assertNotEquals(currentGtidPos[0], gtidSet);
+            // the GTID is added at the end of the transaction
+            assertEquals(gtidSetsAtAnnotateRows, List.of(currentGtidPos[0]));
+            eventListener.waitForAtLeast(EventType.XID, 1, TimeUnit.SECONDS.toMillis(4));
+            assertNotEquals(client.getGtidSet(), currentGtidPos[0]);
         } finally {
             client.disconnect();
         }
