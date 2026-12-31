@@ -290,14 +290,21 @@ public abstract class AbstractRowsEventDataDeserializer<T extends EventData> imp
         return timestamp != null ? new java.sql.Date(timestamp) : null;
     }
 
+    private Serializable asTime(Long timestamp, int fsp) {
+        if (timestamp == null) {
+            return null;
+        }
+        if (deserializeDateAndTimeAsLong) {
+            return microsecondsPrecision ? timestamp * 1000 + fsp % 1000 : timestamp;
+        }
+        return new java.sql.Time(timestamp);
+    }
+
     protected Serializable deserializeTime(ByteArrayInputStream inputStream) throws IOException {
-        int value = inputStream.readInteger(3);
+        int value = (inputStream.readInteger(3) << 8) >> 8;
         int[] split = split(value, 100, 3);
         Long timestamp = asUnixTime(1970, 1, 1, split[2], split[1], split[0], 0);
-        if (deserializeDateAndTimeAsLong) {
-            return castTimestamp(timestamp, 0);
-        }
-        return timestamp != null ? new java.sql.Time(timestamp) : null;
+        return asTime(timestamp, 0);
     }
 
     protected Serializable deserializeTimeV2(int meta, ByteArrayInputStream inputStream) throws IOException {
@@ -314,18 +321,28 @@ public abstract class AbstractRowsEventDataDeserializer<T extends EventData> imp
 
             + fractional-seconds storage (size depends on meta)
         */
-        long time = bigEndianLong(inputStream.read(3), 0, 3);
-        int fsp = deserializeFractionalSeconds(meta, inputStream);
+        int fspLength = (meta + 1) / 2;
+        int totalLength = 3 + fspLength;
+        int payloadBits = totalLength * 8;
+        long time = bigEndianLong(inputStream.read(totalLength), 0, totalLength);
+        boolean negative = bitSlice(time, 0, 1, payloadBits) == 0;
+        if (negative) {
+            time = (1L << (payloadBits - 1)) - time;
+        }
+        int fsp = fspLength > 0
+            ? bitSlice(time, 24, fspLength * 8, payloadBits) * (int) Math.pow(100, 3 - fspLength)
+            : 0;
         Long timestamp = asUnixTime(1970, 1, 1,
-            bitSlice(time, 2, 10, 24),
-            bitSlice(time, 12, 6, 24),
-            bitSlice(time, 18, 6, 24),
+            bitSlice(time, 2, 10, payloadBits),
+            bitSlice(time, 12, 6, payloadBits),
+            bitSlice(time, 18, 6, payloadBits),
             fsp / 1000
         );
-        if (deserializeDateAndTimeAsLong) {
-            return castTimestamp(timestamp, fsp);
+        if (negative && timestamp != null) {
+            timestamp = -timestamp;
+            fsp = -fsp;
         }
-        return timestamp != null ? new java.sql.Time(timestamp) : null;
+        return asTime(timestamp, fsp);
     }
 
     protected Serializable deserializeTimestamp(ByteArrayInputStream inputStream) throws IOException {
