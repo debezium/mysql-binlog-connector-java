@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Expose the microseconds of the statement start time as `QueryEventData.getMicroseconds()`
+  (debezium/dbz#3418). Together with the timestamp of the event header, this is the time that
+  functions such as `CURRENT_TIMESTAMP` return in the statement. It is null if the event does not
+  contain it. MySQL records it only for statements that use fractional seconds.
 - Keep a client disconnected after `disconnect()` (debezium/dbz#3092). A client that was
   disconnected right after `connect(timeout)` returned, or from `LifecycleListener.onConnect`, could
   be left with a keepalive thread that reconnected it one keepalive interval later. The keepalive

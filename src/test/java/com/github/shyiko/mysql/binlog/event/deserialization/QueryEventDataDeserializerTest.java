@@ -92,27 +92,109 @@ public class QueryEventDataDeserializerTest {
     }
 
     @Test
-    public void testReadTimeZone() {
+    public void testReadTimeZone() throws IOException {
         // the catalog variable of MySQL 5.0.0 to 5.0.3 is followed by a terminating zero
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             variable(2, "std"), bytes(0),
             variable(5, "SYSTEM"))), "SYSTEM");
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             bytes(7, 0, 0),
             variable(5, "Asia/Seoul"))), "Asia/Seoul");
         // MariaDB's collations with one pair and with none
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             bytes(131, 1, 45, 0, 46, 1),
             variable(5, "+01:00"))), "+01:00");
-        assertEquals(QueryEventDataDeserializer.readTimeZone(concat(
+        assertEquals(readTimeZone(concat(
             bytes(131, 0),
             variable(5, "-03:30"))), "-03:30");
-        assertNull(QueryEventDataDeserializer.readTimeZone(new byte[0]));
+        assertNull(readTimeZone(new byte[0]));
         // truncated
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(5, 6, '+', '0', '9')));
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(5)));
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(131)));
-        assertNull(QueryEventDataDeserializer.readTimeZone(bytes(131, 9, 8, 0, 8, 0)));
+        assertNull(readTimeZone(bytes(5, 6, '+', '0', '9')));
+        assertNull(readTimeZone(bytes(5)));
+        assertNull(readTimeZone(bytes(131)));
+        assertNull(readTimeZone(bytes(131, 9, 8, 0, 8, 0)));
+    }
+
+    @Test
+    public void testDeserializeWithMicroseconds() throws IOException {
+        // as MySQL 8.4 writes them for "alter table ... default current_timestamp(6)", 823016 is 0x0C8EE8
+        byte[] statusVariables = concat(
+            bytes(0, 0, 0, 0, 0),
+            bytes(1, 0, 0, 0, 0, 0, 0, 0, 0),
+            variable(6, "std"),
+            bytes(4, 255, 0, 255, 0, 255, 0),
+            variable(5, "+09:00"),
+            bytes(12, 1, 't', 0),
+            bytes(13, 0xE8, 0x8E, 0x0C),
+            bytes(16, 1),
+            bytes(17, 1, 2, 3, 4, 5, 6, 7, 8),
+            bytes(18, 255, 0));
+
+        QueryEventData data = deserializer.deserialize(event(statusVariables, "t", "alter table e add column c int"));
+
+        assertEquals(data.getMicroseconds(), Integer.valueOf(823016));
+        assertEquals(data.getTimeZone(), "+09:00");
+        assertEquals(data.getDatabase(), "t");
+        assertEquals(data.getSql(), "alter table e add column c int");
+        assertEquals(data.toString(), "QueryEventData{threadId=7, executionTime=0, errorCode=0, database='t', " +
+            "sql='alter table e add column c int', timeZone='+09:00', microseconds=823016}");
+    }
+
+    @Test
+    public void testDeserializeWithMicrosecondsOfMariaDb() throws IOException {
+        byte[] statusVariables = concat(
+            bytes(0, 0, 0, 0, 0),
+            bytes(1, 0, 0, 0, 0, 0, 0, 0, 0),
+            variable(6, "std"),
+            bytes(131, 1, 45, 0, 46, 1),
+            bytes(4, 45, 0, 45, 0, 8, 0),
+            variable(5, "Asia/Seoul"),
+            bytes(11, 4, 'r', 'o', 'o', 't', 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'),
+            bytes(128, 0x3F, 0x42, 0x0F),
+            bytes(129, 1, 0, 0, 0, 0, 0, 0, 0));
+
+        QueryEventData data = deserializer.deserialize(event(statusVariables, "t", "alter table e add column c int"));
+
+        assertEquals(data.getMicroseconds(), Integer.valueOf(999999));
+        assertEquals(data.getTimeZone(), "Asia/Seoul");
+    }
+
+    @Test
+    public void testMicrosecondsAfterVariablesOfVariableLength() throws IOException {
+        // no databases, several databases, and too many databases, for which the server writes 254 and no names
+        assertEquals(readMicroseconds(concat(bytes(12, 0), bytes(13, 1, 0, 0))), Integer.valueOf(1));
+        assertEquals(readMicroseconds(concat(bytes(12, 2, 'a', 'b', 0, 'c', 0), bytes(13, 1, 0, 0))), Integer.valueOf(1));
+        assertEquals(readMicroseconds(concat(bytes(12, 254), bytes(13, 1, 0, 0))), Integer.valueOf(1));
+        // an invoker with an empty user and host
+        assertEquals(readMicroseconds(concat(bytes(11, 0, 0), bytes(12, 1, 'a', 0), bytes(13, 1, 0, 0))), Integer.valueOf(1));
+    }
+
+    @Test
+    public void testMicrosecondsAreZeroOrMissing() throws IOException {
+        assertEquals(readMicroseconds(bytes(13, 0, 0, 0)), Integer.valueOf(0));
+        assertNull(readMicroseconds(new byte[0]));
+        assertNull(readMicroseconds(variable(5, "+09:00")));
+        // after an unknown variable
+        assertNull(readMicroseconds(concat(bytes(99, 1), bytes(13, 1, 0, 0))));
+        // truncated
+        assertNull(readMicroseconds(bytes(13, 1, 0)));
+        assertNull(readMicroseconds(bytes(11, 1, 'a')));
+        assertNull(readMicroseconds(bytes(12)));
+        assertNull(readMicroseconds(bytes(12, 2, 'a')));
+    }
+
+    @Test
+    public void testTimeZoneIsKeptWhenLaterVariableIsUnknownOrTruncated() throws IOException {
+        assertEquals(readTimeZone(concat(variable(5, "+09:00"), bytes(99, 1))), "+09:00");
+        assertEquals(readTimeZone(concat(variable(5, "+09:00"), bytes(13, 1))), "+09:00");
+    }
+
+    private String readTimeZone(byte[] statusVariables) throws IOException {
+        return deserializer.deserialize(event(statusVariables, "", "")).getTimeZone();
+    }
+
+    private Integer readMicroseconds(byte[] statusVariables) throws IOException {
+        return deserializer.deserialize(event(statusVariables, "", "")).getMicroseconds();
     }
 
     private static ByteArrayInputStream event(byte[] statusVariables, String database, String sql) {

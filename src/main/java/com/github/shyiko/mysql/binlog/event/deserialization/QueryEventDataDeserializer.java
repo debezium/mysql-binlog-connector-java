@@ -38,8 +38,16 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
     private static final int Q_CHARSET_DATABASE_CODE = 8;
     private static final int Q_TABLE_MAP_FOR_UPDATE_CODE = 9;
     private static final int Q_MASTER_DATA_WRITTEN_CODE = 10;
+    private static final int Q_INVOKER = 11;
+    private static final int Q_UPDATED_DB_NAMES = 12;
+    private static final int Q_MICROSECONDS = 13;
+    // the microseconds of MariaDB
+    private static final int Q_HRNOW = 128;
     // MariaDB 11.2 and later, written before the time zone when the statement resolves the collation of a charset
     private static final int Q_CHARACTER_SET_COLLATIONS = 131;
+
+    // written by MySQL instead of the number of databases when there are too many of them, without any names
+    private static final int OVER_MAX_DBS_IN_EVENT_MTS = 254;
 
     @Override
     public QueryEventData deserialize(ByteArrayInputStream inputStream) throws IOException {
@@ -48,20 +56,18 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
         eventData.setExecutionTime(inputStream.readLong(4));
         inputStream.skip(1); // length of the name of the database
         eventData.setErrorCode(inputStream.readInteger(2));
-        eventData.setTimeZone(readTimeZone(inputStream.read(inputStream.readInteger(2)))); // status variables block
+        readStatusVariables(inputStream.read(inputStream.readInteger(2)), eventData);
         eventData.setDatabase(inputStream.readZeroTerminatedString());
         eventData.setSql(inputStream.readString(inputStream.available()));
         return eventData;
     }
 
     /**
-     * Reads the time zone from the status variables. The server writes the variables that can precede the time zone
-     * first, and they are skipped. An unknown variable ends the search, as the length of its value is not known.
-     *
-     * @return the time zone, or null if the status variables do not contain it
+     * Reads the time zone and the microseconds from the status variables. The server writes the variables that can
+     * precede them first, and they are skipped. An unknown variable ends the search, as the length of its value is not
+     * known. The values that were read before an unknown or a truncated variable are kept.
      */
-    // visible for testing
-    static String readTimeZone(byte[] statusVariables) {
+    private static void readStatusVariables(byte[] statusVariables, QueryEventData eventData) {
         int position = 0;
         while (position < statusVariables.length) {
             int code = statusVariables[position++] & 0xFF;
@@ -85,7 +91,7 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
                 case Q_CHARACTER_SET_COLLATIONS:
                     // a count of pairs of a charset and a collation, two bytes each
                     if (position >= statusVariables.length) {
-                        return null;
+                        return;
                     }
                     position += 1 + (statusVariables[position] & 0xFF) * 4;
                     break;
@@ -94,19 +100,53 @@ public class QueryEventDataDeserializer implements EventDataDeserializer<QueryEv
                 case Q_TIME_ZONE_CODE:
                     // a length and a name, followed by a terminating zero for the old catalog variable
                     if (position >= statusVariables.length) {
-                        return null;
+                        return;
                     }
                     int length = statusVariables[position++] & 0xFF;
                     if (code == Q_TIME_ZONE_CODE) {
-                        return position + length <= statusVariables.length ?
-                            new String(statusVariables, position, length, StandardCharsets.US_ASCII) : null;
+                        if (position + length > statusVariables.length) {
+                            return;
+                        }
+                        eventData.setTimeZone(new String(statusVariables, position, length, StandardCharsets.US_ASCII));
                     }
                     position += length + (code == Q_CATALOG_CODE ? 1 : 0);
                     break;
+                case Q_INVOKER:
+                    // the user and the host, each with its length
+                    for (int i = 0; i < 2; i++) {
+                        if (position >= statusVariables.length) {
+                            return;
+                        }
+                        position += 1 + (statusVariables[position] & 0xFF);
+                    }
+                    break;
+                case Q_UPDATED_DB_NAMES:
+                    // a count of zero-terminated names
+                    if (position >= statusVariables.length) {
+                        return;
+                    }
+                    int databases = statusVariables[position++] & 0xFF;
+                    if (databases != OVER_MAX_DBS_IN_EVENT_MTS) {
+                        for (int i = 0; i < databases; i++) {
+                            while (position < statusVariables.length && statusVariables[position] != 0) {
+                                position++;
+                            }
+                            position++;
+                        }
+                    }
+                    break;
+                case Q_MICROSECONDS:
+                case Q_HRNOW:
+                    if (position + 3 <= statusVariables.length) {
+                        eventData.setMicroseconds((statusVariables[position] & 0xFF)
+                            | (statusVariables[position + 1] & 0xFF) << 8
+                            | (statusVariables[position + 2] & 0xFF) << 16);
+                    }
+                    // the last variable of interest
+                    return;
                 default:
-                    return null;
+                    return;
             }
         }
-        return null;
     }
 }
